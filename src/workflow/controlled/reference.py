@@ -50,8 +50,15 @@ def sample(card: dict) -> dict:
                                 "min": float(finite.min()) if finite.numel() else None,
                                 "max": float(finite.max()) if finite.numel() else None,
                                 "nonfinite": value.numel() - finite.numel()})
-        return {"status": "sampled", "source": "synthetic_cpu", "uuid": key, "outputs": outputs,
-                "input_mutated": mutated, "reference_aliases_inputs": aliases, "input_risk": aliases or mutated}
+        return {
+            "status": "sampled",
+            "source": "synthetic_cpu",
+            "uuid": key,
+            "outputs": outputs,
+            "input_mutated": mutated,
+            "reference_aliases_inputs": aliases,
+            "input_risk": aliases or mutated,
+        }
     return {"status": "skipped", "reason": "no small concrete CPU input"}
 
 

@@ -25,7 +25,9 @@ def read(path: Path) -> Any:
 
 
 def save(path: Path, value: Any) -> None:
-    atomic_write_bytes(path, (json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode())
+    atomic_write_bytes(
+        path, (json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode()
+    )
 
 
 def sha(path: Path) -> str:
@@ -37,7 +39,9 @@ def sha(path: Path) -> str:
 
 
 def digest(value: Any) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
 
 
 def regular(path: Path) -> None:
@@ -148,11 +152,18 @@ def _source_diff(previous: Path | None, current: Path) -> str:
     def extract(path: Path | None) -> dict[str, list[str]]:
         if not path:
             return {}
-        return {s["path"]: s["content"].splitlines() for s in read(path / "solution.json")["sources"]}
+        return {
+            s["path"]: s["content"].splitlines() for s in read(path / "solution.json")["sources"]
+        }
 
     before, after = extract(previous), extract(current)
-    return "\n".join(line for name in sorted(before.keys() | after.keys()) for line in
-                     difflib.unified_diff(before.get(name, []), after.get(name, []), name, name, n=2, lineterm=""))
+    return "\n".join(
+        line
+        for name in sorted(before.keys() | after.keys())
+        for line in difflib.unified_diff(
+            before.get(name, []), after.get(name, []), name, name, n=2, lineterm=""
+        )
+    )
 
 
 def _implementation(payload: dict) -> str:
@@ -164,8 +175,9 @@ def _implementation(payload: dict) -> str:
             files[name] = ast.dump(ast.parse(code, filename=name))
         else:
             # Keep string literals (including comment delimiters inside them).
-            parts = re.findall(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|//[^\n]*|/\*.*?\*/|\w+|[^\s]''',
-                               code, re.S)
+            parts = re.findall(
+                r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|//[^\n]*|/\*.*?\*/|\w+|[^\s]''', code, re.S
+            )
             files[name] = [p for p in parts if not p.startswith(("//", "/*"))]
     return digest([payload["spec"], files])
 
@@ -174,7 +186,10 @@ def _input_risk(payload: dict, reference: str) -> bool:
     """Conservative hints. The diagnostic runner additionally checks actual storage."""
     if re.search(r"\b(?:inplace|in_place|copy_|index_put_|scatter_)\b", str(payload), re.I):
         return True
-    for code in [reference, *(s["content"] for s in payload["sources"] if s["path"].endswith(".py"))]:
+    for code in [
+        reference,
+        *(s["content"] for s in payload["sources"] if s["path"].endswith(".py")),
+    ]:
         try:
             tree = ast.parse(code)
         except SyntaxError:
@@ -193,15 +208,32 @@ def _input_risk(payload: dict, reference: str) -> bool:
                     targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                     if any(isinstance(t, ast.Subscript) for t in targets):
                         return True
-                    if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name) and node.target.id in names:
+                    if (
+                        isinstance(node, ast.AugAssign)
+                        and isinstance(node.target, ast.Name)
+                        and node.target.id in names
+                    ):
                         return True
                 if isinstance(node, ast.Return):
                     expr = node.value
-                    if isinstance(expr, ast.Subscript) or (isinstance(expr, ast.Name) and expr.id in names):
+                    if isinstance(expr, ast.Subscript) or (
+                        isinstance(expr, ast.Name) and expr.id in names
+                    ):
                         return True
-                    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute) and expr.func.attr in {
-                        "view", "reshape", "transpose", "permute", "narrow", "detach", "as_strided",
-                    }:
+                    if (
+                        isinstance(expr, ast.Call)
+                        and isinstance(expr.func, ast.Attribute)
+                        and expr.func.attr
+                        in {
+                            "view",
+                            "reshape",
+                            "transpose",
+                            "permute",
+                            "narrow",
+                            "detach",
+                            "as_strided",
+                        }
+                    ):
                         return True
     return False
 
@@ -221,12 +253,18 @@ def freeze(root: Path, task: Path, run_id: str, constraints: str, previous: dict
         changes = _source_diff(check_snapshot(root, previous) if previous else None, frozen)
         (frozen / "changes.diff").write_text(changes, encoding="utf-8")
         version = {
-            "id": identifier, "run_id": run_id, "task_sha256": public_hash(task),
-            "source_sha256": source_hash, "candidate_sha256": packed["solution_sha256"],
+            "id": identifier,
+            "run_id": run_id,
+            "task_sha256": public_hash(task),
+            "source_sha256": source_hash,
+            "candidate_sha256": packed["solution_sha256"],
             "implementation_sha256": _implementation(payload),
-            "input_risk": reference.get("input_risk") is True or _input_risk(payload, read(task / "definition.json")["reference"]),
-            "files": packed["source_sha256"], "definition": payload["definition"],
-            "changes": changes[:4000], "changes_path": str(frozen / "changes.diff"),
+            "input_risk": reference.get("input_risk") is True
+            or _input_risk(payload, read(task / "definition.json")["reference"]),
+            "files": packed["source_sha256"],
+            "definition": payload["definition"],
+            "changes": changes[:4000],
+            "changes_path": str(frozen / "changes.diff"),
             "snapshot": str(frozen),
         }
         check_snapshot(root, version, task)
@@ -239,7 +277,9 @@ def freeze(root: Path, task: Path, run_id: str, constraints: str, previous: dict
         return {"error": str(exc)}
 
 
-def clean_rebuild(root: Path, task: Path, run_id: str, version: dict, dest: Path, constraints: str) -> None:
+def clean_rebuild(
+    root: Path, task: Path, run_id: str, version: dict, dest: Path, constraints: str
+) -> None:
     policy = authority(root, run_id, "verify")
     if (policy.get("version") != version["id"] or version["run_id"] != run_id
             or policy.get("candidate_sha256") != version["candidate_sha256"]
@@ -305,10 +345,15 @@ def publish(root: Path, task: Path, run_id: str, version: dict) -> dict:
         if hashlib.sha256(data).hexdigest() != policy["record_sha256"].get(evaluation_id):
             raise ValueError(f"evaluation record changed: {evaluation_id}")
         result = json.loads(data)
-        if (result["run_id"] != run_id or result["id"] != evaluation_id or result["kind"] != kind
-                or result["version_id"] != version["id"] or result["task_sha256"] != version["task_sha256"]
-                or result["source_sha256"] != version["source_sha256"]
-                or result["candidate_sha256"] != version["candidate_sha256"]):
+        if (
+            result["run_id"] != run_id
+            or result["id"] != evaluation_id
+            or result["kind"] != kind
+            or result["version_id"] != version["id"]
+            or result["task_sha256"] != version["task_sha256"]
+            or result["source_sha256"] != version["source_sha256"]
+            or result["candidate_sha256"] != version["candidate_sha256"]
+        ):
             raise ValueError("foreign evaluation")
         names = {"solution": "solution.json", "traces": "traces.jsonl"}
         if kind in {"full", "verify"}:

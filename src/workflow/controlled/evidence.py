@@ -19,8 +19,11 @@ def compile_error(log: str, solution: Path, index: dict) -> dict:
     hit = next((i for i, line in enumerate(lines) if _ERROR.search(line)
                 and not re.search(r"(?:g?make|ninja):|error: .*command failed", line, re.I)), None)
     if hit is None:
-        return {"first_error": next((line for line in lines if "error" in line.lower()), log[-1000:]),
-                "diagnostic": log[-3000:], "signature": "build:" + re.sub(r":\d+", "", log[-300:])}
+        return {
+            "first_error": next((line for line in lines if "error" in line.lower()), log[-1000:]),
+            "diagnostic": log[-3000:],
+            "signature": "build:" + re.sub(r":\d+", "", log[-300:]),
+        }
     first = lines[hit]
     loc = _LOCATION.search(first)
     call = lines[hit + 1] if len(lines) > hit + 1 else ""
@@ -32,19 +35,33 @@ def compile_error(log: str, solution: Path, index: dict) -> dict:
                 if 0 <= n < len(code):
                     call = code[n]
                     break
-    symbol = re.search(r"(?:call to|member named|identifier|overload for|function(?= ['‘\x60])) ['‘\x60]?([\w:]+)", first)
+    symbol = re.search(
+        r"(?:call to|member named|identifier|overload for|function(?= ['‘\x60])) ['‘\x60]?([\w:]+)",
+        first,
+    )
     if not symbol:
         symbol = re.search(r"([\w:]+)\s*(?:<[^;()]+>)?\(", call)
     name = symbol.group(1) if symbol else ""
     notes = lines[hit + 1:hit + 35]
-    options = [line[:2000] for line in lines if re.search(r"(?:^|\s)-(?:I|D|O|std=|mcpu=|march=|c\s)", line)]
-    arguments = [line for line in notes if re.search(r"argument|conversion|deduced|parameter", line, re.I)]
+    options = [
+        line[:2000]
+        for line in lines
+        if re.search(r"(?:^|\s)-(?:I|D|O|std=|mcpu=|march=|c\s)", line)
+    ]
+    arguments = [
+        line for line in notes if re.search(r"argument|conversion|deduced|parameter", line, re.I)
+    ]
     evidence = {
-        "first_error": first, "call_site": call, "symbol": name,
-        "arguments": arguments[:6], "options": options[:2],
-        "instantiation": [x for x in lines[:hit + 15] if "instantiat" in x or "required from" in x][-6:],
+        "first_error": first,
+        "call_site": call,
+        "symbol": name,
+        "arguments": arguments[:6],
+        "options": options[:2],
+        "instantiation": [
+            x for x in lines[: hit + 15] if "instantiat" in x or "required from" in x
+        ][-6:],
         "declarations": [line for line in notes if "candidate" in line or "declared" in line][:8],
-        "diagnostic": "\n".join(lines[max(0, hit - 3):hit + 15])[:5000],
+        "diagnostic": "\n".join(lines[max(0, hit - 3) : hit + 15])[:5000],
         "lookup": lookup(index, "symbol", name, {"call": call}) if name else None,
     }
     # Exclude build roots, timestamps, line and column drift. Keep argument types.
@@ -80,7 +97,9 @@ def _phase(status: str) -> str:
     return "runtime"
 
 
-def read_traces(path: Path, card: dict, *, device, sync: str | None) -> tuple[list[dict], list[int]]:
+def read_traces(
+    path: Path, card: dict, *, device, sync: str | None
+) -> tuple[list[dict], list[int]]:
     rows, malformed = [], []
     if not path.is_file():
         return [], []
@@ -102,26 +121,53 @@ def read_traces(path: Path, card: dict, *, device, sync: str | None) -> tuple[li
                 correctness = evaluation.get("correctness") or {}
                 log = "\n".join(str(x) for x in (evaluation.get("error"), evaluation.get("message"),
                                                 evaluation.get("log"), trace.get("log")) if x)
-                details = evaluation.get("error_details") or correctness.get("error_details") or trace.get("error_details")
+                details = (
+                    evaluation.get("error_details")
+                    or correctness.get("error_details")
+                    or trace.get("error_details")
+                )
                 origin = meta.get("input_source")
                 actual_device = meta.get("device")
                 row = {
-                    "uuid": key, "status": status, "phase": evaluation.get("stage") or evaluation.get("phase") or _phase(status),
-                    "line": lineno, "position": len(rows), "log": log[:3000],
-                    "error_details": details, "correctness": correctness,
-                    "library_sha256": _hash(meta.get("library_sha256") or meta.get("loaded_library_sha256")),
+                    "uuid": key,
+                    "status": status,
+                    "phase": evaluation.get("stage") or evaluation.get("phase") or _phase(status),
+                    "line": lineno,
+                    "position": len(rows),
+                    "log": log[:3000],
+                    "error_details": details,
+                    "correctness": correctness,
+                    "library_sha256": _hash(
+                        meta.get("library_sha256") or meta.get("loaded_library_sha256")
+                    ),
                     "input_sha256": _hash(meta.get("input_sha256")),
                     "input_source": origin if isinstance(origin, str) and origin.strip() else None,
                     "seed": meta["seed"] if type(meta.get("seed")) is int else None,
-                    "device": actual_device if type(actual_device) is int and actual_device >= 0 else None,
+                    "device": (
+                        actual_device if type(actual_device) is int and actual_device >= 0 else None
+                    ),
                     "sync": meta["sync"] if meta.get("sync") in ("async", "blocking") else None,
                     "requested": {"seed": card["seed"], "sync": sync, "device": device},
                     "independent_inputs": meta.get("independent_inputs") is True,
-                    "input_risk": bool(meta.get("input_risk") or evaluation.get("shared_inputs")
-                                       or evaluation.get("reference_aliases_inputs") or evaluation.get("input_mutated")),
+                    "input_risk": bool(
+                        meta.get("input_risk")
+                        or evaluation.get("shared_inputs")
+                        or evaluation.get("reference_aliases_inputs")
+                        or evaluation.get("input_mutated")
+                    ),
                 }
-                row["missing"] = [k for k in ("library_sha256", "input_sha256", "input_source", "seed", "device", "sync")
-                                  if row[k] is None]
+                row["missing"] = [
+                    k
+                    for k in (
+                        "library_sha256",
+                        "input_sha256",
+                        "input_source",
+                        "seed",
+                        "device",
+                        "sync",
+                    )
+                    if row[k] is None
+                ]
                 if status != "PASSED":
                     row["case"] = card["cases"].get(key)
                 rows.append(row)
@@ -136,32 +182,66 @@ def make_record(root: Path, version: dict, folder: Path, kind: str, expected: li
     traces = folder / "traces.jsonl"
     rows, malformed = read_traces(traces, card, device=feedback.get("device"), sync=sync)
     artifacts = {"traces": str(traces), "solution": str(folder / "solution.json")}
-    for path in ["feedback.json", "stdout.log", "stderr.log", "process.json", "command.json", "runtime.env",
-                 "candidate_manifest.json", "diagnostic_artifacts.json", "failure_manifest.json"]:
+    for path in [
+        "feedback.json",
+        "stdout.log",
+        "stderr.log",
+        "process.json",
+        "command.json",
+        "runtime.env",
+        "candidate_manifest.json",
+        "diagnostic_artifacts.json",
+        "failure_manifest.json",
+    ]:
         if (folder / path).is_file():
             artifacts[path] = str(folder / path)
     observation = {
-        "id": folder.name, "kind": kind, "run_id": version["run_id"], "version_id": version["id"],
-        "source_sha256": version["source_sha256"], "candidate_sha256": sha(folder / "solution.json"),
-        "task_sha256": card["task_sha256"], "mode": feedback.get("kind"),
-        "status": feedback.get("status"), "exit_code": feedback.get("exit_code"),
-        "summary": feedback.get("summary"), "metrics": feedback.get("metrics", {}),
-        "attribution": feedback.get("attribution"), "device": feedback.get("device"),
-        "expected": expected, "order": [r["uuid"] for r in rows], "rows": rows, "malformed": malformed,
-        "artifacts": artifacts, "selection": selection, "duration_s": feedback.get("duration_s"),
-        "artifact_sha256": {name: sha(Path(value)) for name, value in artifacts.items()
-                            if name in {"solution", "feedback.json", "traces"} and Path(value).is_file()},
+        "id": folder.name,
+        "kind": kind,
+        "run_id": version["run_id"],
+        "version_id": version["id"],
+        "source_sha256": version["source_sha256"],
+        "candidate_sha256": sha(folder / "solution.json"),
+        "task_sha256": card["task_sha256"],
+        "mode": feedback.get("kind"),
+        "status": feedback.get("status"),
+        "exit_code": feedback.get("exit_code"),
+        "summary": feedback.get("summary"),
+        "metrics": feedback.get("metrics", {}),
+        "attribution": feedback.get("attribution"),
+        "device": feedback.get("device"),
+        "expected": expected,
+        "order": [r["uuid"] for r in rows],
+        "rows": rows,
+        "malformed": malformed,
+        "artifacts": artifacts,
+        "selection": selection,
+        "duration_s": feedback.get("duration_s"),
+        "artifact_sha256": {
+            name: sha(Path(value))
+            for name, value in artifacts.items()
+            if name in {"solution", "feedback.json", "traces"} and Path(value).is_file()
+        },
         "input_risk": any(r["input_risk"] for r in rows),
     }
-    stderr = (folder / "stderr.log").read_text(errors="replace") if (folder / "stderr.log").is_file() else ""
+    stderr = (
+        (folder / "stderr.log").read_text(errors="replace")
+        if (folder / "stderr.log").is_file()
+        else ""
+    )
     if stderr:
         observation["stderr"] = stderr[-2500:]
-    codes = re.findall(r"\b(?:507|500|107|100)\d{3}\b", "\n".join([stderr, *(r["log"] for r in rows)]))
+    codes = re.findall(
+        r"\b(?:507|500|107|100)\d{3}\b", "\n".join([stderr, *(r["log"] for r in rows)])
+    )
     if codes:
         observation["error_lookup"] = lookup(read(root / "index.json"), "error", codes[0])
     if feedback.get("attribution") == "build" or any(r["status"] == "COMPILE_ERROR" for r in rows):
         observation["diagnostic"] = compile_error(
-            "\n".join([*(r["log"] for r in rows), stderr]), folder / "solution.json", read(root / "index.json"))
+            "\n".join([*(r["log"] for r in rows), stderr]),
+            folder / "solution.json",
+            read(root / "index.json"),
+        )
     observation = _json_safe(observation)
     save(folder / "observation.json", observation)
     return observation

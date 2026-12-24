@@ -39,7 +39,9 @@ def _device_process(kb: Path, directory: Path, runtime: Path, action: str,
     _, env = _prepare_evaluation_runtime(directory, runtime)
     env.update(overrides)
     save(directory / "command.json", {"cmd": cmd, "cwd": str(kb), "env": env})
-    code, stdout, stderr, _ = run_with_pg_timeout(cmd, cwd=kb, env={**os.environ, **env}, timeout=timeout)
+    code, stdout, stderr, _ = run_with_pg_timeout(
+        cmd, cwd=kb, env={**os.environ, **env}, timeout=timeout
+    )
     (directory / "stdout.log").write_text(stdout, encoding="utf-8")
     (directory / "stderr.log").write_text(stderr, encoding="utf-8")
     return code, time.monotonic() - start
@@ -52,24 +54,46 @@ def compile_candidate(root: Path, kb: Path, runtime: Path, version: dict, timeou
     code, elapsed = _device_process(kb, directory, runtime, "build", timeout, {"VERBOSE": "1"})
     lib = directory / "kernel.so"
     logs = [directory / "stderr.log", directory / "stdout.log"]
-    logs.extend(path for path in directory.rglob("*.log") if path not in logs and not path.is_symlink())
+    logs.extend(
+        path for path in directory.rglob("*.log") if path not in logs and not path.is_symlink()
+    )
     log = "\n".join(path.read_text(errors="replace") for path in logs)
     record = {
-        "mode": "compile", "kind": "compile", "id": f"compile-{version['id']}",
-        "run_id": version["run_id"], "version_id": version["id"],
-        "candidate_sha256": sha(directory / "solution.json"), "source_sha256": version["source_sha256"],
-        "task_sha256": version["task_sha256"], "duration_s": elapsed, "exit_code": code,
-        "status": "completed" if code == 0 and lib.is_file() else "unsupported" if code in (0, 78) else "failure",
+        "mode": "compile",
+        "kind": "compile",
+        "id": f"compile-{version['id']}",
+        "run_id": version["run_id"],
+        "version_id": version["id"],
+        "candidate_sha256": sha(directory / "solution.json"),
+        "source_sha256": version["source_sha256"],
+        "task_sha256": version["task_sha256"],
+        "duration_s": elapsed,
+        "exit_code": code,
+        "status": (
+            "completed"
+            if code == 0 and lib.is_file()
+            else "unsupported" if code in (0, 78) else "failure"
+        ),
         "built_library_sha256": sha(lib) if code == 0 and lib.is_file() else None,
-        "diagnostic": compile_error(log, frozen / "solution.json", read(root / "index.json")) if code else None,
-        "artifacts": {str(p.relative_to(directory)): str(p) for p in [*logs, directory / "command.json"]},
+        "diagnostic": (
+            compile_error(log, frozen / "solution.json", read(root / "index.json"))
+            if code
+            else None
+        ),
+        "artifacts": {
+            str(p.relative_to(directory)): str(p) for p in [*logs, directory / "command.json"]
+        },
     }
     save(directory / "observation.json", record)
     return record
 
 
 def _device() -> str:
-    return (os.getenv("SEAM_ASCEND_DEVICE") or os.getenv("ASCEND_RT_VISIBLE_DEVICES", "").split(",")[0] or "0")
+    return (
+        os.getenv("SEAM_ASCEND_DEVICE")
+        or os.getenv("ASCEND_RT_VISIBLE_DEVICES", "").split(",")[0]
+        or "0"
+    )
 
 
 def _lease(kind: str, owner: str, required_device: int | None = None):
@@ -81,7 +105,9 @@ def _lease(kind: str, owner: str, required_device: int | None = None):
     cards = None if is_auto_device(device) else [int(device)]
     if required_device is not None:
         if type(required_device) is not int or required_device not in (cards or parse_cards()):
-            raise ValueError(f"recorded device {required_device} is outside the configured NPU pool")
+            raise ValueError(
+                f"recorded device {required_device} is outside the configured NPU pool"
+            )
         cards = [required_device]
     return acquire_npu(cards=cards, kind=kind, owner=f"controlled:{owner}")
 
@@ -101,7 +127,9 @@ def run_probes(root: Path, kb: Path, runtime: Path, version: dict, kind: str, pa
     selection = None
     if kind == "fast":
         inferred = changed_branches(card, (frozen / "changes.diff").read_text(encoding="utf-8"))
-        selection = select_cases(card, [*params["branches"], *inferred], params["failures"], params["passed"])
+        selection = select_cases(
+            card, [*params["branches"], *inferred], params["failures"], params["passed"]
+        )
         selection["inferred"] = inferred
         trials = [{"uuids": selection["selected"], "sync": "async"}]
     elif kind == "independent":
@@ -115,26 +143,47 @@ def run_probes(root: Path, kb: Path, runtime: Path, version: dict, kind: str, pa
     with _lease("fast", kind, params.get("required_device")) as device:
         for trial in trials:
             keys = trial["uuids"]
-            if not keys or len(set(keys)) != len(keys) or any(key not in card["cases"] for key in keys):
+            if (
+                not keys
+                or len(set(keys)) != len(keys)
+                or any(key not in card["cases"] for key in keys)
+            ):
                 raise ValueError("invalid probe UUIDs")
             if trial["sync"] not in {"blocking", "async"}:
                 raise ValueError("invalid synchronization mode")
-            trial_kind = "input_baseline" if kind == "independent" and not trial.get("independent") else kind
+            trial_kind = (
+                "input_baseline" if kind == "independent" and not trial.get("independent") else kind
+            )
             directory = root / "probes" / f"{trial_kind}-{uuid4().hex}"
             _stage(frozen, directory)
             shutil.copyfile(built / "kernel.so", directory / "kernel.so")
             workloads = [card["cases"][key]["original"] for key in keys]
             (directory / "workload.jsonl").write_text(
-                "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in workloads), encoding="utf-8")
+                "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in workloads),
+                encoding="utf-8",
+            )
             action = "independent" if trial.get("independent") else "probe"
             code, elapsed = _device_process(kb, directory, runtime, action, params["timeout"], {
                 "ASCEND_RT_VISIBLE_DEVICES": str(device),
                 "ASCEND_LAUNCH_BLOCKING": "1" if trial["sync"] == "blocking" else "0",
             })
-            feedback = {"exit_code": code, "duration_s": elapsed, "kind": "probe", "device": device,
-                        "status": "completed" if code == 0 else "unsupported" if code == 78 else "failure"}
-            record = make_record(root, version, directory, trial_kind, keys, feedback, sync=trial["sync"],
-                                 selection=selection)
+            feedback = {
+                "exit_code": code,
+                "duration_s": elapsed,
+                "kind": "probe",
+                "device": device,
+                "status": "completed" if code == 0 else "unsupported" if code == 78 else "failure",
+            }
+            record = make_record(
+                root,
+                version,
+                directory,
+                trial_kind,
+                keys,
+                feedback,
+                sync=trial["sync"],
+                selection=selection,
+            )
             records.append(record)
             if code:
                 break
@@ -194,10 +243,20 @@ def controlled(request: dict) -> dict:
         return publish(root, task, run_id, version)
     check_snapshot(root, version, task)
     kb = Path(context["KERNELBENCH_ROOT"])
-    runtime = Path(execution["scope"]["state"]["phase_1_5_operator_runtime_configure"]["environment_file"])
+    runtime = Path(
+        execution["scope"]["state"]["phase_1_5_operator_runtime_configure"]["environment_file"]
+    )
     if action == "compile":
         result = compile_candidate(root, kb, runtime, version, params["timeout"])
-    elif action in {"fast", "baseline", "diagnose", "independent", "compare", "replay", "regression"}:
+    elif action in {
+        "fast",
+        "baseline",
+        "diagnose",
+        "independent",
+        "compare",
+        "replay",
+        "regression",
+    }:
         result = run_probes(root, kb, runtime, version, action, params)
     elif action in {"full", "verify"}:
         result = full_eval(root, task, kb, version, action, params, constraints, runtime)

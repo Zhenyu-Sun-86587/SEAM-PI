@@ -157,7 +157,9 @@ def _classify_timeout(trace_count: int, stdout: str, stderr: str) -> str:
     evidence = f"{stdout}\n{stderr}".lower()
     if any(marker in evidence for marker in ("segmentation fault", "sigsegv", "core dumped")):
         return "host_crash"
-    if any(marker in evidence for marker in ("devmm", "507035", "vector core", "page fault", "aivec")):
+    if any(
+        marker in evidence for marker in ("devmm", "507035", "vector core", "page fault", "aivec")
+    ):
         return "device_memory_fault"
     if any(marker in evidence for marker in ("setflag", "waitflag", "synchronize", "device hang")):
         return "device_sync_hang"
@@ -326,7 +328,9 @@ def _record_evaluation(
     manifest = build_failure_manifest(result, evaluation_dir / "traces.jsonl", solution)
     manifest["candidate_manifest"] = result["candidate_manifest"]
     manifest_path = evaluation_dir / "failure_manifest.json"
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
     result["failure_manifest_path"] = str(manifest_path)
     history_path = output / "iteration_history.json"
     history = []
@@ -337,7 +341,9 @@ def _record_evaluation(
         except json.JSONDecodeError:
             history = []
     history.append(manifest)
-    history_path.write_text(json.dumps(history, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    history_path.write_text(
+        json.dumps(history, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
     result["iteration_history_path"] = str(history_path)
     return result
 
@@ -464,9 +470,7 @@ def build_failure_manifest(
         "materialized_source_sha256": result.get("candidate_manifest", {}).get(
             "materialized_source_sha256", ""
         ),
-        "writeback_status": result.get("candidate_manifest", {}).get(
-            "writeback_status", ""
-        ),
+        "writeback_status": result.get("candidate_manifest", {}).get("writeback_status", ""),
         "total": result.get("total_workloads", 0),
         "passed": result.get("passed_workloads", 0),
         "executed_count": result.get("executed_count", 0),
@@ -476,7 +480,12 @@ def build_failure_manifest(
         "failure_origins": result.get("failure_origins", {}),
         "feedback_path": result.get("feedback_path", ""),
         "trace_complete": bool(result.get("trace_complete")),
-        "invalid_reason": "" if result.get("evaluation_valid") else result.get("failure_category") or result.get("evaluation_status", "incomplete_traces"),
+        "invalid_reason": (
+            ""
+            if result.get("evaluation_valid")
+            else result.get("failure_category")
+            or result.get("evaluation_status", "incomplete_traces")
+        ),
         "traces_path": str(traces_path),
         "evaluation_scope": result.get("evaluation_scope", "unknown"),
         "evaluation_completeness": result.get("evaluation_completeness", "unknown"),
@@ -711,7 +720,11 @@ def detect_operator_runtime(
         "torch_version": torch_data.splitlines()[0] if torch_data else "",
         "torch_npu_version": torch_npu_data,
         "npu_available": "True" in torch_data,
-        "device_count": int(npu_data.splitlines()[0]) if npu_ok and npu_data.splitlines() and npu_data.splitlines()[0].isdigit() else 0,
+        "device_count": (
+            int(npu_data.splitlines()[0])
+            if npu_ok and npu_data.splitlines() and npu_data.splitlines()[0].isdigit()
+            else 0
+        ),
         "device_names": npu_data.splitlines()[1:] if npu_ok else [],
         "target_soc": target_soc,
         "driver_version": smi_data[:1000] if smi_ok else "",
@@ -915,23 +928,39 @@ def summarize_workloads(operator_name: str, workloads: list[dict[str, Any]]) -> 
             x_shape = _workload_shape(inputs.get("x", {}))
             k = _scalar_value(inputs, "k")
             if x_shape and isinstance(k, int):
-                axis = dim if isinstance(dim, int) and dim < 0 else (dim if isinstance(dim, int) else len(x_shape) - 1)
+                axis = (
+                    dim
+                    if isinstance(dim, int) and dim < 0
+                    else (dim if isinstance(dim, int) else len(x_shape) - 1)
+                )
                 axis = axis + len(x_shape) if axis < 0 else axis
                 if 0 <= axis < len(x_shape) and k > x_shape[axis]:
-                    invalid.append({"index": index, "reason": f"k={k} exceeds x.shape[{axis}]={x_shape[axis]}"})
+                    invalid.append(
+                        {"index": index, "reason": f"k={k} exceeds x.shape[{axis}]={x_shape[axis]}"}
+                    )
         elif lowered == "scatter":
             x_shape = _workload_shape(inputs.get("x", {}))
             index_spec = inputs.get("index", {})
             index_range = index_spec.get("range") if isinstance(index_spec, dict) else None
-            if x_shape and isinstance(dim, int) and isinstance(index_range, list) and len(index_range) == 2:
+            if (
+                x_shape
+                and isinstance(dim, int)
+                and isinstance(index_range, list)
+                and len(index_range) == 2
+            ):
                 axis = dim + len(x_shape) if dim < 0 else dim
                 low, high = index_range
                 if 0 <= axis < len(x_shape) and isinstance(high, int) and isinstance(low, int):
                     if high > x_shape[axis] or low < -x_shape[axis]:
-                        invalid.append({
-                            "index": index,
-                            "reason": f"index range [{low},{high}) exceeds x.shape[{axis}]={x_shape[axis]}",
-                        })
+                        invalid.append(
+                            {
+                                "index": index,
+                                "reason": (
+                                    f"index range [{low},{high}) exceeds "
+                                    f"x.shape[{axis}]={x_shape[axis]}"
+                                ),
+                            }
+                        )
 
     summary = {
         "workload_count": len(workloads),
@@ -1388,7 +1417,9 @@ def _index_diagnostic_artifacts(
     }
     directories["work"] = {
         "path": str(work_root),
-        "status": "missing" if not work_root.exists() else "empty" if not work_count else "populated",
+        "status": (
+            "missing" if not work_root.exists() else "empty" if not work_count else "populated"
+        ),
         "file_count": work_count,
         "total_size_bytes": work_bytes,
         "work_artifact_file_count": work_artifact_count,
@@ -1484,7 +1515,10 @@ def format_diagnostic_artifacts_context(
         "directories": directories,
         "files": [],
         "omitted_from_prompt": 0,
-        "full_index_note": "Read index_path for the complete indexed file list; files on disk may exceed the index cap.",
+        "full_index_note": (
+            "Read index_path for the complete indexed file list; "
+            "files on disk may exceed the index cap."
+        ),
     }
 
     for entry in candidates:
@@ -1524,7 +1558,10 @@ def format_diagnostic_artifacts_context(
             "directories": directories,
             "files": [],
             "omitted_from_prompt": len(candidates),
-            "full_index_note": "Read index_path for the complete indexed file list; files on disk may exceed the index cap.",
+            "full_index_note": (
+                "Read index_path for the complete indexed file list; "
+                "files on disk may exceed the index cap."
+            ),
         }
         serialized = json.dumps(rendered, ensure_ascii=False, separators=(",", ":"))
     return serialized

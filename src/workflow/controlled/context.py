@@ -29,7 +29,11 @@ _FAMILIES = {
 def _operations(reference: str) -> list[str]:
     try:
         tree = ast.parse(reference)
-        names = [ast.unparse(node.func).split(".")[-1] for node in ast.walk(tree) if isinstance(node, ast.Call)]
+        names = [
+            ast.unparse(node.func).split(".")[-1]
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+        ]
         if any(isinstance(node, ast.MatMult) for node in ast.walk(tree)):
             names.append("matmul")
     except SyntaxError:
@@ -47,14 +51,22 @@ def _matrix_operands(reference: str) -> tuple | None:
     runs = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "run"]
     if len(runs) != 1:
         return None
-    body = [n for n in runs[0].body if not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant))]
+    body = [
+        n
+        for n in runs[0].body
+        if not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant))
+    ]
     if len(body) != 1 or not isinstance(body[0], ast.Return):
         return None
     product = body[0].value
     if isinstance(product, ast.BinOp) and isinstance(product.op, ast.MatMult):
         op, args = "matmul", [product.left, product.right]
-    elif (isinstance(product, ast.Call) and ast.unparse(product.func) in {"torch.bmm", "torch.mm", "torch.matmul"}
-          and len(product.args) == 2 and not product.keywords):
+    elif (
+        isinstance(product, ast.Call)
+        and ast.unparse(product.func) in {"torch.bmm", "torch.mm", "torch.matmul"}
+        and len(product.args) == 2
+        and not product.keywords
+    ):
         op, args = product.func.attr, product.args
     else:
         return None
@@ -73,7 +85,11 @@ def _matrix_dimensions(inputs: dict, matrix: tuple) -> dict:
     dimensions = []
     for name, transpose in operands:
         shape = inputs.get(name, {}).get("shape")
-        if not isinstance(shape, list) or len(shape) not in {2, 3} or not all(type(s) is int for s in shape):
+        if (
+            not isinstance(shape, list)
+            or len(shape) not in {2, 3}
+            or not all(type(s) is int for s in shape)
+        ):
             return {}
         if ((transpose or op == "mm") and len(shape) != 2) or (op == "bmm" and len(shape) != 3):
             return {}
@@ -85,8 +101,10 @@ def _matrix_dimensions(inputs: dict, matrix: tuple) -> dict:
     sources = {"M": [a[-2]], "K": [a[-1], b[-2]], "N": [b[-1]]}
     if len(a) == 3 and a[0][0] == b[0][0]:
         sources["B"] = [a[0], b[0]]
-    return {"derived_axes": {axis: values[0][0] for axis, values in sources.items()},
-            "axis_sources": {axis: [path for _, path in values] for axis, values in sources.items()}}
+    return {
+        "derived_axes": {axis: values[0][0] for axis, values in sources.items()},
+        "axis_sources": {axis: [path for _, path in values] for axis, values in sources.items()},
+    }
 
 
 def _case(definition: dict, row: dict, matrix: tuple | None = None) -> dict:
@@ -96,7 +114,10 @@ def _case(definition: dict, row: dict, matrix: tuple | None = None) -> dict:
         if isinstance(spec, dict):
             inputs[name] = dict(spec)
     for name, spec in (row.get("inputs") or {}).items():
-        inputs[name] = {**inputs.get(name, {}), **(spec if isinstance(spec, dict) else {"value": spec})}
+        inputs[name] = {
+            **inputs.get(name, {}),
+            **(spec if isinstance(spec, dict) else {"value": spec}),
+        }
     for spec in inputs.values():
         if isinstance(spec.get("shape"), list):
             spec["shape"] = [axes.get(d, d) if isinstance(d, str) else d for d in spec["shape"]]
@@ -109,7 +130,11 @@ def _case(definition: dict, row: dict, matrix: tuple | None = None) -> dict:
 
 
 def task_card(task: Path, definition: dict, constraints: str) -> dict:
-    rows = [json.loads(line) for line in (task / "workload.jsonl").read_text().splitlines() if line.strip()]
+    rows = [
+        json.loads(line)
+        for line in (task / "workload.jsonl").read_text().splitlines()
+        if line.strip()
+    ]
     cases: dict = {}
     matrix = _matrix_operands(definition["reference"])
     for row in rows:
@@ -156,7 +181,9 @@ def pin_index(db: Path) -> dict:
         try:
             connection = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
             try:
-                row = connection.execute("SELECT value FROM meta WHERE key = 'cann_version'").fetchone()
+                row = connection.execute(
+                    "SELECT value FROM meta WHERE key = 'cann_version'"
+                ).fetchone()
                 version = row[0] if row else None
             finally:
                 connection.close()
@@ -182,16 +209,25 @@ def lookup(index: dict, mode: str, query: str, conditions: dict | None = None) -
         answer = functions[mode](db, query, limit=12 if mode == "symbol" else 4)
     except (sqlite3.Error, IndexError, KeyError, ValueError) as exc:
         answer = {"mode": mode, "query": query, "db_ready": False, "note": str(exc)}
-    if not answer.get("db_ready") or not (answer.get("results") or answer.get("docs") or answer.get("symbols")):
+    if not answer.get("db_ready") or not (
+        answer.get("results") or answer.get("docs") or answer.get("symbols")
+    ):
         answer["missing"] = mode if answer.get("db_ready") else "kb.sqlite"
         answer["fallback_cards"] = query_kb.query_search(
             Path(query_kb.DEFAULT_CARDS_DIR) / ".no-index", query, kind="docs", limit=2
         )["docs"]
         if not answer["fallback_cards"]:
-            answer["available_cards"] = [p.name for p in sorted(query_kb.DEFAULT_CARDS_DIR.glob("*.md"))]
+            answer["available_cards"] = [
+                p.name for p in sorted(query_kb.DEFAULT_CARDS_DIR.glob("*.md"))
+            ]
             answer["card_match"] = False
-    answer.update(index_sha256=index["sha256"], version=index["version"], cards_version=index["cards_version"],
-                  conditions=conditions or {}, verify_against_target_headers=True)
+    answer.update(
+        index_sha256=index["sha256"],
+        version=index["version"],
+        cards_version=index["cards_version"],
+        conditions=conditions or {},
+        verify_against_target_headers=True,
+    )
     return answer
 
 
@@ -207,11 +243,23 @@ def collect_knowledge(card: dict, index: dict) -> list[dict]:
 
 def reference_sample(root: Path) -> dict:
     # CPU diagnostics only. Never execute user-supplied candidate code in the bridge.
-    cmd = [sys.executable, "-I", str(Path(__file__).with_name("reference.py")), str(root / "card.json")]
+    cmd = [
+        sys.executable,
+        "-I",
+        str(Path(__file__).with_name("reference.py")),
+        str(root / "card.json"),
+    ]
     for attempt in range(2):
         try:
-            proc = subprocess.run(cmd, cwd=root, timeout=20, capture_output=True, text=True, check=False,
-                                  env={**os.environ, "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"})
+            proc = subprocess.run(
+                cmd,
+                cwd=root,
+                timeout=20,
+                capture_output=True,
+                text=True,
+                check=False,
+                env={**os.environ, "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"},
+            )
             if proc.returncode:
                 return {"status": "unavailable", "error": proc.stderr[-1000:]}
             return json.loads(proc.stdout)
@@ -251,7 +299,10 @@ def prepare(request: dict) -> dict:
         reference = pool.submit(reference_sample, root)
         report = detect_operator_runtime(kernelbench_root=context["KERNELBENCH_ROOT"],
                                          target_soc=context["TARGET_SOC"], probe_in_root=True)
-        save(root / "research.json", {"knowledge": knowledge.result(), "reference": reference.result()})
+        save(
+            root / "research.json",
+            {"knowledge": knowledge.result(), "reference": reference.result()},
+        )
     report["task_card"] = str(root / "card.json")
     report["research"] = str(root / "research.json")
     report["index"] = read(root / "index.json")
@@ -300,8 +351,15 @@ def changed_branches(card: dict, diff: str) -> list[dict]:
 
 
 def _group(case: dict):
-    return tuple((name, str(s.get("dtype")), len(s.get("shape") or []), str(s.get("layout") or s.get("format")))
-                 for name, s in case["inputs"].items())
+    return tuple(
+        (
+            name,
+            str(s.get("dtype")),
+            len(s.get("shape") or []),
+            str(s.get("layout") or s.get("format")),
+        )
+        for name, s in case["inputs"].items()
+    )
 
 
 def _distance(a: dict, b: dict) -> tuple:
@@ -310,8 +368,11 @@ def _distance(a: dict, b: dict) -> tuple:
                    if isinstance(value, (int, float)) and isinstance(right.get(k), (int, float)))
     for key, spec in a["inputs"].items():
         other = b["inputs"].get(key, {})
-        distance += sum(abs(i - j) for i, j in zip(spec.get("shape") or [], other.get("shape") or [])
-                        if isinstance(i, int) and isinstance(j, int))
+        distance += sum(
+            abs(i - j)
+            for i, j in zip(spec.get("shape") or [], other.get("shape") or [])
+            if isinstance(i, int) and isinstance(j, int)
+        )
     return _group(a) != _group(b), distance
 
 
@@ -333,11 +394,24 @@ def select_cases(card: dict, branches: list, failures: list[str], passed: list[s
         add(key, "counterexample")
         neighbors = [p for p in passed if p in cases and p != key]
         if neighbors:
-            add(min(neighbors, key=lambda p: (_distance(cases[key], cases[p]), abs(ids.index(p) - ids.index(key)))), "nearby pass")
+            add(
+                min(
+                    neighbors,
+                    key=lambda p: (
+                        _distance(cases[key], cases[p]),
+                        abs(ids.index(p) - ids.index(key)),
+                    ),
+                ),
+                "nearby pass",
+            )
         else:
             missing.append(f"no known passing neighbor for {key}")
     for branch in branches:
-        if not isinstance(branch, dict) or not isinstance(branch.get("op"), str) or branch["op"] not in comparisons:
+        if (
+            not isinstance(branch, dict)
+            or not isinstance(branch.get("op"), str)
+            or branch["op"] not in comparisons
+        ):
             missing.append(f"unsupported branch {branch}")
             continue
         choices: dict[bool, list] = {True: [], False: []}
@@ -346,14 +420,18 @@ def select_cases(card: dict, branches: list, failures: list[str], passed: list[s
             missing.append(f"unsupported divisor for {branch}")
             continue
         for key, case in cases.items():
-            if branch.get("dtype") and not any(s.get("dtype") == branch["dtype"] for s in case["inputs"].values()):
+            if branch.get("dtype") and not any(
+                s.get("dtype") == branch["dtype"] for s in case["inputs"].values()
+            ):
                 continue
             value = _axis(case, str(branch.get("axis")))
             threshold = branch.get("value")
             if isinstance(value, (int, float)) and isinstance(threshold, (int, float)):
                 if divisor:
                     value %= divisor
-                choices[comparisons[branch["op"]](value, threshold)].append((abs(value - threshold), key))
+                choices[comparisons[branch["op"]](value, threshold)].append(
+                    (abs(value - threshold), key)
+                )
         for side, candidates in choices.items():
             if candidates:
                 add(min(candidates)[1], f"branch {branch} = {side}")
@@ -367,5 +445,9 @@ def select_cases(card: dict, branches: list, failures: list[str], passed: list[s
             groups.add(group)
     if not branches:
         missing.append("no mapped branch predicate supplied")
-    return {"selected": list(selected), "reasons": selected, "uncovered": [i for i in ids if i not in selected],
-            "missing": missing}
+    return {
+        "selected": list(selected),
+        "reasons": selected,
+        "uncovered": [i for i in ids if i not in selected],
+        "missing": missing,
+    }

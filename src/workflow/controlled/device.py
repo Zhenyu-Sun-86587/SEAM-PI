@@ -76,7 +76,9 @@ def _input_digest(value) -> str:
 
 def _shares(left, right) -> bool:
     ptrs = {(t.device, t.untyped_storage().data_ptr()) for t in _tensors(left) if t.numel()}
-    return any((t.device, t.untyped_storage().data_ptr()) in ptrs for t in _tensors(right) if t.numel())
+    return any(
+        (t.device, t.untyped_storage().data_ptr()) in ptrs for t in _tensors(right) if t.numel()
+    )
 
 
 def _number(tensor):
@@ -90,7 +92,9 @@ def error_details(actual, expected) -> list:
     details = []
     for i, (got, want) in enumerate(zip(_tensors(actual), _tensors(expected))):
         if got.shape != want.shape or not got.numel():
-            details.append({"output": i, "actual_shape": list(got.shape), "expected_shape": list(want.shape)})
+            details.append(
+                {"output": i, "actual_shape": list(got.shape), "expected_shape": list(want.shape)}
+            )
             continue
         delta = (got.cpu().double() - want.cpu().double()).abs()
         flat = int(delta.nan_to_num(nan=float("inf"), posinf=float("inf")).argmax())
@@ -99,8 +103,15 @@ def error_details(actual, expected) -> list:
             coords.append(flat % size)
             flat //= size
         point = tuple(reversed(coords))
-        details.append({"output": i, "coordinate": list(point), "actual": _number(got[point]),
-                        "reference": _number(want[point]), "nonfinite": int((~torch.isfinite(delta)).sum())})
+        details.append(
+            {
+                "output": i,
+                "coordinate": list(point),
+                "actual": _number(got[point]),
+                "reference": _number(want[point]),
+                "nonfinite": int((~torch.isfinite(delta)).sum()),
+            }
+        )
     return details
 
 
@@ -130,9 +141,16 @@ def probe(directory: Path, definition, solution, independent: bool) -> None:
     # A user-supplied config may rely on the runner's default. Record the
     # resolved value from BenchmarkConfig and never invent a seed for full Eval.
     seed = load(directory, "config.json").get("seed")
-    config = BenchmarkConfig(benchmark_reference=False, warmup_runs=0, iterations=1, npu_id=0, npu_ids=[0],
-                             enable_anti_hack=[], solution_source_dir=str(directory / "sources"),
-                             **({"seed": seed} if seed is not None else {}))
+    config = BenchmarkConfig(
+        benchmark_reference=False,
+        warmup_runs=0,
+        iterations=1,
+        npu_id=0,
+        npu_ids=[0],
+        enable_anti_hack=[],
+        solution_source_dir=str(directory / "sources"),
+        **({"seed": seed} if seed is not None else {}),
+    )
     visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "")
     library = directory / "kernel.so"
     binary = hashlib.sha256(library.read_bytes()).hexdigest()
@@ -150,18 +168,29 @@ def probe(directory: Path, definition, solution, independent: bool) -> None:
             continue
         workload = Workload.model_validate(json.loads(line))
         provenance = {
-            "library_sha256": binary, "seed": config.seed, "independent_inputs": independent,
+            "library_sha256": binary,
+            "seed": config.seed,
+            "independent_inputs": independent,
             "sync": "blocking" if os.getenv("ASCEND_LAUNCH_BLOCKING") == "1" else "async",
             "device": None,
-            "input_source": "KernelBench.gen_inputs" if independent else "KernelBench.build_baseline",
+            "input_source": (
+                "KernelBench.gen_inputs" if independent else "KernelBench.build_baseline"
+            ),
         }
         stage = "reference"
         try:
             if independent:
                 inputs = gen_inputs(definition, workload, "npu:0", config.seed)
-                outputs = _run_reference(definition.reference, list(_clone(inputs)), list(definition.outputs))
-                baseline = BaselineHandle(definition_name=definition.name, workload_uuid=workload.uuid,
-                                          device="npu:0", inputs=list(inputs), outputs=outputs)
+                outputs = _run_reference(
+                    definition.reference, list(_clone(inputs)), list(definition.outputs)
+                )
+                baseline = BaselineHandle(
+                    definition_name=definition.name,
+                    workload_uuid=workload.uuid,
+                    device="npu:0",
+                    inputs=list(inputs),
+                    outputs=outputs,
+                )
             else:
                 baseline = evaluator.build_baseline(definition, workload, "npu:0", config)
             torch.npu.synchronize()
@@ -188,14 +217,24 @@ def probe(directory: Path, definition, solution, independent: bool) -> None:
             status = str(getattr(ev.status, "value", ev.status))
             if status == "PASSED" and not captured:
                 raise ValueError("evaluator reported a pass without running the candidate")
-            provenance["input_risk"] |= (_shares(captured, baseline.inputs)
-                                         or _input_digest(baseline.inputs) != provenance["input_sha256"])
+            provenance["input_risk"] |= (
+                _shares(captured, baseline.inputs)
+                or _input_digest(baseline.inputs) != provenance["input_sha256"]
+            )
             evaluation = {"status": status, "log": str(ev.log or "")}
             if status == "INCORRECT_NUMERICAL":
                 evaluation["error_details"] = error_details(captured, expected)
         except Exception:
-            evaluation = {"status": "RUNTIME_ERROR", "stage": stage, "log": traceback.format_exc()[-3000:]}
-        row = {"workload": {"uuid": workload.uuid}, "evaluation": evaluation, "provenance": provenance}
+            evaluation = {
+                "status": "RUNTIME_ERROR",
+                "stage": stage,
+                "log": traceback.format_exc()[-3000:],
+            }
+        row = {
+            "workload": {"uuid": workload.uuid},
+            "evaluation": evaluation,
+            "provenance": provenance,
+        }
         with (directory / "traces.jsonl").open("a", encoding="utf-8") as stream:
             print(json.dumps(row, ensure_ascii=False, allow_nan=False), file=stream)
 
