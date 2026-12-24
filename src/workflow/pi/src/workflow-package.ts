@@ -47,6 +47,11 @@ async function repositoryBindings(repository: string): Promise<Record<string, st
   }
   // The YAML is archived in the package, not a runtime dependency.
   for (const root of ['src/workflow', 'src/eval', 'src/core', '.memory/skills', localSkills]) await visit(root, /\.(md|py|json|sh)$/)
+  // Pin retrieval code and small, versioned metadata. The run records the
+  // actual database fingerprint, including any deployment-specific override.
+  await visit('src/scripts', /^query_kb\.py$/)
+  await visit('knowledge/ascendc_8.3rc1/cards', /\.md$/)
+  await visit('knowledge/ascendc_8.3rc1/index', /^manifest\.json$/)
   for (const root of [piRoot, `${piRoot}/agent-core`]) {
     await visit(`${root}/src`, /\.ts$/)
     await visit(`${root}/dist`, /\.js$/)

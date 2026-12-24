@@ -5,6 +5,8 @@ import type { SeamController } from './controller.js'
 export { SeamController, type ControllerConfig } from './controller.js'
 export { PiRuntime } from './pi-runtime.js'
 export { environmentModel, type PiModel } from './pi-agent.js'
+export { roleTools as controlledRoleTools } from './controlled/tools.js'
+export type { Limits as ControlledLimits } from './controlled/budget.js'
 
 const parameters = Type.Object({
   action: Type.Union(['run', 'status', 'wait', 'cancel', 'restore_chat', 'close_chat'].map(name => Type.Literal(name))),

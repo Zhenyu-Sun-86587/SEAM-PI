@@ -11,6 +11,7 @@ SEAM 从 KernelBench 任务的参考实现和工作负载生成 Ascend C 算子�
 | 任务 | 入口 |
 | --- | --- |
 | 按工作流生成、评测和修复单个算子 | [run_operator.sh](src/workflow/run_operator.sh) |
+| 用 Controlled 保留主会话，在证据冲突时暂停修改并独立复验 | [运行与无卡复现](docs/controlled-operator.md) · `run_operator.sh --workflow controlled` |
 | 按 KernelBench 难度批量运行工作流 | [run_operator_levels.sh](src/workflow/run_operator_levels.sh) |
 | 在一个 Pi 会话中迭代，支持续跑 | [run_operator_agent.sh](src/autonomous/run_operator_agent.sh) |
 | 在多张 NPU 上调度单会话任务 | [schedule_operator_runs.py](src/autonomous/schedule_operator_runs.py) |
@@ -31,6 +32,7 @@ python -m pytest src/tests -q
 
 npm --prefix src/workflow/pi ci --ignore-scripts
 npm --prefix src/workflow/pi run typecheck
+npm --prefix src/workflow/pi run audit
 SEAM_TEST_PYTHON="$(command -v python)" npm --prefix src/workflow/pi test
 
 npm --prefix src/autonomous/pi ci --ignore-scripts

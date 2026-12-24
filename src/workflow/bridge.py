@@ -175,6 +175,11 @@ def builtin(request):
     phase = execution["phase"]
     params = phase.get("params", {})
     operation = phase.get("operation", params.get("operation"))
+    if operation in {"operator_artifact_initialize", "operator_artifact_pack", "operator_kernelbench_eval"}:
+        policy = Path(request["output_dir"]) / "controlled" / "authority.json"
+        if policy.exists():
+            return result({"operation": operation, "packed": False, "operator_passed": False,
+                           "errors": ["Controlled requires the authorized host operation"]}, False)
     task = str(context.get("OPERATOR_TASK_DIR") or "")
     if operation in {"operator_task_validate", "operator_artifact_initialize", "operator_artifact_pack", "operator_artifact_validate", "operator_kernelbench_eval"} and not task:
         raise ValueError("OPERATOR_TASK_DIR is required")
@@ -193,6 +198,10 @@ def builtin(request):
         root = context.get("KERNELBENCH_ROOT")
         if not root:
             return result({"operation": operation, "runtime_status": "blocked", "blocking_issues": ["KERNELBENCH_ROOT is required"]}, False)
+        if params.get("controlled"):
+            from workflow.controlled.context import prepare
+
+            return result(prepare(request))
         return result(detect_operator_runtime(kernelbench_root=root, target_soc=context.get("TARGET_SOC") or ""))
     if operation == "operator_runtime_configure":
         report = scope["state"].get("phase_1_operator_runtime_detect")
@@ -282,6 +291,10 @@ def render(request):
     execution = request["execution"]
     scope = execution["scope"]
     phase = execution["phase"]
+    if phase.get("prompt_template") in {"controlled_plan", "controlled_develop", "controlled_oracle"}:
+        # Only the host-selected briefing crosses the role boundary.
+        brief = json.dumps(execution["input"]["brief"], ensure_ascii=False, separators=(",", ":"))
+        return {"prompt": PromptLoader().load_prompt(phase["prompt_template"], {"brief": brief})}
     context = {**scope["context"], **scope["loop_vars"]}
     state = scope["loop_state"]
     task = str(context.get("OPERATOR_TASK_DIR") or execution["workspace"])
@@ -424,6 +437,10 @@ def main():
     install_sigterm_exit()
     request = json.load(sys.stdin)
     handlers = {"builtin": builtin, "render": render, "validate": validate}
+    if request["action"] == "controlled":
+        from workflow.controlled.bridge import controlled
+
+        handlers["controlled"] = controlled
     with contextlib.redirect_stdout(sys.stderr):
         output = handlers[request["action"]](request)
     json.dump(output, sys.stdout, ensure_ascii=False, allow_nan=False)

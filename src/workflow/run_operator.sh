@@ -9,6 +9,9 @@ PI_DIR="$REPO_ROOT/src/workflow/pi"
 usage() {
   cat <<'USAGE'
 Usage: bash src/workflow/run_operator.sh OPERATOR_TASK_DIR KERNELBENCH_ROOT --target-soc SOC [options]
+  --workflow kernelbench|controlled   Select the workflow (default: kernelbench)
+  --controlled-budget PATH     JSON file with whole-task limits for Controlled
+  --controlled-kb PATH         Fixed Ascend C SQLite index (missing index uses cards)
   --operator-output-dir DIR    New task output directory
   --operator-constraints PATH  API policy (default: docs/operator_constraints.example.json)
   --run-id ID                  Unique task ID
@@ -29,7 +32,7 @@ if (( $# < 2 )); then usage >&2; exit 2; fi
 TASK_DIR="$(realpath -e -- "$1")"
 KERNELBENCH_ROOT="$(realpath -e -- "$2")"
 shift 2
-TARGET_SOC='' OUTPUT_DIR='' RUN_ID=''
+TARGET_SOC='' OUTPUT_DIR='' RUN_ID='' WORKFLOW=kernelbench
 POLICY_PATH="$REPO_ROOT/docs/operator_constraints.example.json"
 SEAM_PROVIDER="${SEAM_PROVIDER:-local-qwen}"
 SEAM_MODEL="${SEAM_MODEL:-qwen3.8-27b}"
@@ -45,6 +48,9 @@ while (( $# )); do
   esac
   [[ -n ${2:-} ]] || fail "$1 requires a value"
   case "$1" in
+    --workflow) WORKFLOW="$2" ;;
+    --controlled-budget) SEAM_CONTROLLED_BUDGET="$(realpath -e -- "$2")"; export SEAM_CONTROLLED_BUDGET ;;
+    --controlled-kb) SEAM_CONTROLLED_KB="$(realpath -m -- "$2")"; export SEAM_CONTROLLED_KB ;;
     --target-soc) TARGET_SOC="$2" ;;
     --operator-output-dir) OUTPUT_DIR="$2" ;;
     --operator-constraints) POLICY_PATH="$(realpath -e -- "$2")" ;;
@@ -62,6 +68,7 @@ while (( $# )); do
   shift 2
 done
 [[ -n $TARGET_SOC ]] || fail '--target-soc is required'
+[[ $WORKFLOW == kernelbench || $WORKFLOW == controlled ]] || fail 'Invalid --workflow'
 [[ $PHASE_TIMEOUT =~ ^[1-9][0-9]*$ ]] || fail 'Invalid phase timeout'
 [[ -z $DEVICE || $DEVICE == auto || $DEVICE =~ ^[0-9]+$ ]] || fail 'Invalid --device (expected N or auto)'
 [[ $SEAM_API_KEY_ENV =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || fail 'Invalid API key variable name'
@@ -71,7 +78,9 @@ done
 [[ -x $PYTHON_BIN ]] || fail "Python not executable: $PYTHON_BIN"
 [[ $PYTHON_BIN == /* ]] || PYTHON_BIN="$PWD/$PYTHON_BIN"
 command -v node >/dev/null || fail 'Install Node.js >=22.19.0'
-command -v bwrap >/dev/null || fail 'Install bubblewrap to isolate workflow bash tools'
+if [[ $WORKFLOW == kernelbench ]]; then
+  command -v bwrap >/dev/null || fail 'Install bubblewrap to isolate workflow bash tools'
+fi
 [[ -f $PI_DIR/dist/operator.js ]] || fail "Build Pi in $PI_DIR first: npm ci --ignore-scripts && npm run build"
 
 TASK_NAME="$(basename "$TASK_DIR")"
@@ -85,9 +94,16 @@ OUTPUT_DIR="$(realpath -e -- "$OUTPUT_DIR")"
 WORKSPACE="$OUTPUT_DIR/workspace"
 [[ ! -e $OUTPUT_DIR/run-root/$RUN_ID && ! -L $WORKSPACE ]] || fail 'Choose a fresh output directory'
 mkdir -- "$WORKSPACE" || fail 'Refusing to overwrite an existing workspace'
-cp -a -- "$TASK_DIR/." "$WORKSPACE/"
-# Only SEAM may publish the solution for this run.
-rm -f -- "$WORKSPACE/solution.json"
+if [[ $WORKFLOW == controlled ]]; then
+  for name in definition.json workload.jsonl config.json; do
+    [[ ! -L $TASK_DIR/$name ]] || fail "Linked task input: $name"
+    if [[ -f $TASK_DIR/$name ]]; then cp -- "$TASK_DIR/$name" "$WORKSPACE/"; fi
+  done
+else
+  cp -a -- "$TASK_DIR/." "$WORKSPACE/"
+  # Only SEAM may publish the solution for this run.
+  rm -f -- "$WORKSPACE/solution.json"
+fi
 AGENT_TMP="$(mktemp -d "${SEAM_AGENT_TMPDIR:-${TMPDIR:-/tmp}}/seam-XXXXXXXX")"
 export TMPDIR="$AGENT_TMP" TMP="$AGENT_TMP" TEMP="$AGENT_TMP" SEAM_OPERATOR_SHORT_TMP_ROOT="$AGENT_TMP/seam-kb"
 export SEAM_PYTHON="$PYTHON_BIN"
@@ -101,7 +117,7 @@ if [[ -z ${!SEAM_API_KEY_ENV:-} && $SEAM_BASE_URL =~ ^https?://(localhost|127\.0
 printf 'Runtime: Pi\nOperator: %s (%s)\nModel: %s/%s\nWorkspace: %s\nState: %s/run-root/%s/state.json\n' \
   "$TASK_NAME" "$LEVEL" "$SEAM_PROVIDER" "$SEAM_MODEL" "$WORKSPACE" "$OUTPUT_DIR" "$RUN_ID"
 node "$PI_DIR/dist/operator.js" "$RUN_ID" "$WORKSPACE" "$OUTPUT_DIR" "$KERNELBENCH_ROOT" \
-  "$TARGET_SOC" "$LEVEL" "$POLICY_PATH" "$PYTHON_BIN" "$PHASE_TIMEOUT" &
+  "$TARGET_SOC" "$LEVEL" "$POLICY_PATH" "$PYTHON_BIN" "$PHASE_TIMEOUT" "$WORKFLOW" &
 child=$!
 trap 'kill -TERM "$child" 2>/dev/null || true; wait "$child" || true; exit 130' INT TERM
 if wait "$child"; then

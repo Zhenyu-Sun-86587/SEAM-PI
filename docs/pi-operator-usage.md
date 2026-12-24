@@ -35,6 +35,10 @@ bash src/workflow/run_operator.sh /path/to/level1/GELU /path/to/npu-kernelbench 
 
 工作流需要 bubblewrap（`bwrap`），本地回环接口可省略密钥。启动器拒绝覆盖已有工作区。`run-root/<runId>/state.json` 记录阶段、终态、工作流包和角色会话；`evaluations/iteration-*/eval-*/` 保存各轮评测和候选快照。批量入口 `src/workflow/run_operator_levels.sh` 也读取 `SEAM_PROVIDER`、`SEAM_MODEL`、`SEAM_BASE_URL`、`SEAM_API_KEY_ENV` 和 `SEAM_PYTHON`。
 
+### Controlled 单题开发
+
+在上述工作流命令中增加 `--workflow controlled`，并使用新的输出目录。主开发和先知共用同一模型，服务需支持 `/tokenize`。该模式只复制公开任务输入，使用受限工具，无需 bubblewrap。宿主核对两次独立全测的 UUID 和完整哈希后才发布 `workspace/solution.json`。启动示例、预算、暂停与无卡回归见 [Controlled 说明](controlled-operator.md)。
+
 ### 自主版：一个 Pi 会话迭代
 
 ```bash

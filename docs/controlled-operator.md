@@ -1,0 +1,117 @@
+# Controlled 单题开发与无卡验收
+
+Controlled 在 [Workflow 的 Pi](../src/workflow/pi/) 上运行。主开发负责同一条算法路线的 Host、分块约定和 Kernel。宿主选择要执行的检查，保管写权限、预算和证据。先知只调查一个具体问题。默认启动命令仍选用旧 Workflow，Autonomous 继续使用独立的 npm 依赖。
+
+## 在设备机启动
+
+准备 Linux、Node 24、npm、Python 3.10+、uv、NPU KernelBench 和可用的 CANN、PyTorch、torch_npu 环境。设备环境应支持 `uv run npu-kernelbench eval`。受限工具无需 Bash 或 bubblewrap。构建器会执行源码，参考抽查也会运行题面中的 Python。应使用可信题面、独立低权限运行环境和受保护的运行目录。工具的路径检查只约束 Pi 工具调用，无法隔离本机原生代码。
+
+主开发和先知使用同一服务，以部署的 Qwen3.8 27B Dense BF16 模型 ID 为准。服务需支持流式 Chat Completions、工具调用和同源的 `POST /tokenize`。例如 `http://127.0.0.1:8002/v1` 对应 `http://127.0.0.1:8002/tokenize`。将密钥留在环境变量中。启动器允许回环地址省略密钥。
+
+```bash
+npm --prefix src/workflow/pi ci --ignore-scripts
+npm --prefix src/workflow/pi run build
+bash src/workflow/run_operator.sh /path/to/level1/GELU /path/to/npu-kernelbench \
+  --workflow controlled --target-soc Ascend910B3 --device auto \
+  --python "$(command -v python)" --operator-output-dir "$PWD/operator_runs/gelu-ctrl-001" \
+  --run-id gelu-ctrl-001 --provider local-qwen --model qwen3.8-27b \
+  --base-url http://127.0.0.1:8002/v1 --api-key-env LOCAL_QWEN_KEY
+```
+
+每次用新的输出目录和 ID。从零开发只复制 `definition.json`、`workload.jsonl` 和可选的 `config.json`。每一行 workload 必须有唯一且非空的字符串 `uuid`。P0 校验任务，P1 探测运行环境并同时查固定资料、抽查小型 CPU 参考，P1.5 创建运行环境。缺设备时状态为 `blocked`，配置成功不能改变这个结论。CPU 抽查使用合成输入，仅供诊断。
+
+资料默认取自 `knowledge/ascendc_8.3rc1/index/kb.sqlite`，可传 `--controlled-kb /path/to/kb.sqlite`。缺库时使用仓库随附的卡片并标明缺项。工作流包绑定检索代码、卡片和现有索引清单。每次运行另记实际数据库摘要，检索时核对文件状态、清单、卡片和检索脚本。运行中切换资料版本会中止本次查询。
+
+## 哪些结果可以交付
+
+[阶段图](../src/workflow/npu_kernelbench_controlled.yaml)由现有编译器生成，worker 通过顶层 `dispatch` 执行宿主选择的下一步。Controlled 不进入旧的修复循环。旧版的五轮上限与默认停滞条件仍然生效。
+
+1. 主开发给出算法、精度、分块、关注的符号及分支。程序补查重载声明。主开发可在 `sources/` 下改源码并写 `solution_spec.json`，按[打包约定](operator-solution-packaging.md)列举每个文件和入口，`definition` 与题名一致。
+2. 程序复制源码、记录差异、调用共享打包器和 API 预检。每次修改立即撤销当前验证状态。工作区中的 `solution.json` 只在最终交付时创建。
+3. 编译错误、快测反例和新增全测错误回到同一个开发会话。快测考虑分支两侧、旧反例、相邻通过例和基础代表例。缺少数值错误日志时单独复测坐标与双方数值。快测通过时进入共享的 `full` 评测。诊断工具不支持时也可以转入全测，已承诺的异步回归必须先完成。
+4. Controller 对照题卡逐行检查原始记录。当前版本需满足进程正常退出、`full`、`metrics.operator_passed=true`，以及预期 UUID 各出现一次且全为 `PASSED`。随后在新的任务、构建和缓存目录从冻结源码重新打包，要求候选哈希相同，再进行第二次独立全测。输入共享有风险时，参考和候选还需使用独立副本逐例复核。发布前重新核对冻结源码、获准的全测、异步回归和输入复核的记录及原件哈希。
+5. 运行结束后查看 `run-root/<runId>/state.json` 的 `status`、`state.controlled.reason` 和 `state.controlled.recovery`。只有成功写出 `workspace/solution.json` 才会记录 `complete`。环境或服务不可用时为 `blocked`。无可验证方案、预算耗尽、评测无效或复验失败时为 `failed`。原始反馈、最佳实测快照及反例保留在运行目录，失败版本不会发布。
+
+共享评分格式仍为 `kernelbench.feedback.v1`。原始分数可能为全过，例如重复 UUID 顶替一条缺测用例或写完记录后进程异常退出。交付以 Controller 的最终状态为准。
+
+主开发申报的输入风险随候选完整哈希保留。真实观测标出共享风险，或对照中出现独立副本失败时，本题之后的交付都要复核。Controller 按 UUID 比对独立副本的种子、初始输入指纹与任务配置及各次已知观测。如果两次全测合起来仍缺少某个 UUID 的输入凭据，宿主在同一张卡上先补跑普通输入基线，再跑独立副本。两者都沿用题面的原始顺序，包括看起来像数字的字符串 UUID。输入矛盾记为 `blocked/independent_input_mismatch`，独立副本暴露的假过记为 `failed/shared_input_false_pass`。
+
+### 快测怎样覆盖本次改动
+
+主开发可在 `branches` 里提交条件，例如 `{"axis":"K","op":">=","value":2800,"dtype":"float32"}`。源码差异会补充简单的阈值和取模条件，如 `x.shape[1] < 19`、`A.size(2) % 16 == 0`。题卡保留原始 workload。对直接的矩阵乘法，程序还能从参考实现与匹配的输入形状推导维度。以 `BatchMatmul-038` 为例，`A.2` 和 `B.1` 都是 3999，因此记录 `derived_axes.K=3999`，来源写入 `axis_sources.K`。
+
+选例结果的 `reasons` 记录入选原因，`missing` 列出未覆盖的条件，`uncovered` 列出未跑的 UUID。复合表达式、修改过的中间张量和部分动态布局需要开发者补充分支条件。快测不能证明已覆盖全部实现路径。
+
+## 暂停、调查与交还
+
+只用短 `candidate_id` 无法确认两次加载了同一个库。逐例记录加载库的 SHA-256、输入来源与内容指纹、种子、卡号、顺序和同步方式。请求的配置保存在 `requested`，未知的实际观测列入 `missing`。探针用运行时的逻辑设备号和可见卡映射确认所用卡号，缺失的观测不能用租约号补齐。
+
+自动检查、主开发的 `replay` 和两种角色的 `compare_runs` 都能触发暂停。同版本下整批失败、单跑通过时，宿主立即禁止正式编辑、回滚和发布，同一轮里的下一次写入也会被拒绝。对比条件不足时，先补同库、同输入的基线。若证实旧记录不可比且有效基线一致，只解除对应 UUID 的暂停。多个冲突按顺序处理，`pause` 记录当前项，`pending_conflicts` 记录其余项。所有冲突解决后才恢复写权限。
+
+主开发可读证据、重放、运行 `compare_runs` 或发出 `consult`。先知按委托获得独立会话。新委托只能读取题卡、当前快照、获准的本版原始观测和本次委托生成的资料。上一张委托的问答、预测及会话交接内容不会随证据 ID 传递。编辑后尚未冻结新版本时，旧评测也不能给新委托作证。先知可以零实验返回建议。改变阻塞、顺序或输入副本时，每次在新进程与隔离副本中执行，记录预测、反证条件和实测结果。同组对照持有同一张卡的租约。先知给出 `answered`、`narrowed` 或 `unresolved`，附证据 ID、适用范围和下一项检查。
+
+| `compare_runs.factor` | 每组对照改变的条件 |
+| --- | --- |
+| `blocking` | 同一单例分别异步和阻塞运行 |
+| `order` | 原顺序与目标 UUID 移到首位的顺序。逐例核对输入指纹，保留其余用例的相对顺序 |
+| `inputs` | 同一单例异步运行，参考分别使用默认输入和独立副本 |
+
+一条成功单测或口头推测都无法解锁。主开发用 `resume` 指明暂停候选的完整哈希、对照 ID、修复方向、具体方案及异步回归 UUID。宿主检查可比性、稳定的成对复现及修复方向。修复后，宿主先在新库上逐一复跑对照中失败的异步试验，再按常规选例快测。单例故障重跑干净单例，顺序故障保留失败批次的完整顺序和每个用例的种子、输入来源及内容指纹。即使启用 `--device auto`，对照及回归也要租用原故障卡。无法复现这些条件时，任务进入 `blocked`。
+
+单纯分数不涨不会触发写锁。相同首错或回归交替时，宿主会检查源码是否有实质改动、故障阶段是否推进，以及补测有没有给出新信息。需要调查时才委托先知，缺少新手段时不重复同一委托。
+
+## 预算与上下文
+
+可传 `--controlled-budget /path/to/limits.json` 覆盖下列[默认值](../src/workflow/pi/src/controlled/budget.ts)。按整题计算，设备和墙钟以秒计。`--phase-timeout` 另行限制单个阶段。`--max-iter` 为旧入口保留的兼容参数。
+
+```json
+{
+  "tokens": 2000000, "builds": 40, "deviceSeconds": 14400, "wallSeconds": 21600,
+  "window": 262144, "generation": 16384, "repairTokens": 32768, "oracleTokens": 65536,
+  "oracleExperiments": 4, "compileSeconds": 600, "probeSeconds": 120, "fullSeconds": 2400
+}
+```
+
+- 发送前用服务端 tokenizer 对实际消息、工具定义、历史思考、工具返回及生成模板计数，预留 `generation`。窗口取配置与服务端上限中的较小值。请求使用 `reasoning_effort=xhigh`、`chat_template_kwargs.enable_thinking=true` 和 `preserve_thinking=true`。Chat Completions 只提供合并生成上限，记录 `separateThinkingLimitSupported=false`。思考上限 262144、回答上限 131072 不相加。服务不支持计数或请求字段时检查模型请求记录。
+- 每轮按返回的 usage 扣费，含缓存读写和重试。缺失用量时按预留量保守记账。换算法、不兼容回滚或下一请求装不下时，重建开发会话并带回题目、当前源码、证据及待解问题。窗口溢出时还会生成摘要，使用 `evidence` 工具按 `original_brief` 给出的 ID 分页取回完整交接内容。预算与写锁继续有效。
+- 同一阶段内，工具返回再次填满窗口时可继续重建。若压缩后的交接材料本身也放不下，宿主以 `context_window_exceeded` 结束主开发。阶段超时保留版本、写锁、证据、预算和恢复说明。
+- 编译及每次正式全测各计一次构建。实验执行前检查可用时长和次数，并为修复、承诺的回归与最终复验留量。输入有风险且尚缺实测指纹时，额外预留两次探针额度用于普通基线和独立副本。主动咨询和自动调查共享整题预算。一次两组各两次的对照消耗四次实验。设备时间保守计入租约等待与进程开销。
+
+## 查回决策原件
+
+运行根为 `<output>/run-root/<runId>/controlled/`。以下文件均仅在本次运行内有效。
+
+| 文件 | 用途 |
+| --- | --- |
+| `card.json`、`research.json`、`index.json` | UUID 到题面、参考抽查、资料和版本 |
+| `decisions.jsonl`、`authority.json` | 每一步的前后状态、允许的下一步、会话、预算、引用和当前权限 |
+| `versions/<id>/`、`builds/<id>/` | 冻结源码、规格、包、差异、编译记录和构建产物 |
+| `records/<证据 ID>.json` | 从决策到对应观察、快照、委托或对照的索引 |
+| `evaluations/iteration-*/eval-*/` | 两次全测各自的 `solution.json`、`feedback.json`、`traces.jsonl` 及进程和诊断原件 |
+| `probes/`、`suites/` | 隔离运行的探针和任务副本 |
+
+[模拟决策摘录](controlled-example.jsonl)来自下方 `BatchMatmul-038` 测试。该测试只内置公开用例 030 至 039 的形状和类型，外部进程返回模拟观测。第 15 步暂停，第 19 步拒绝编辑，第 33 步完成四次单例对照，第 38 步通过交还审核，第 43 步冻结修复版。第 45 步的 `regression` 指向新库在原卡、原输入上执行的异步单例，第 48 步核对两份全测并发布到测试工作区。摘录中的 `simulation=true` 表明这些结果只验证流程。重新运行时会生成新的评测和会话 ID。
+
+## 无卡复现
+
+准备 Node 24、[项目开发依赖和 CPU PyTorch](../README.md#不使用-npu-的开发检查)。从仓库根目录执行。保留测试临时目录时，输出会打印 `Test-only artifacts` 路径，决策记录位于该目录的 `runs/fixture/controlled/`。
+
+```bash
+set -e
+export SEAM_TEST_PYTHON="$(command -v python)"
+python -m pytest src/tests -q
+for pi in src/workflow/pi src/autonomous/pi; do
+  npm --prefix "$pi" ci --ignore-scripts
+  npm --prefix "$pi" run typecheck
+  if [ "$pi" = src/workflow/pi ]; then npm --prefix "$pi" run audit; fi
+  npm --prefix "$pi" test
+done
+
+cd src/workflow/pi
+SEAM_KEEP_CONTROLLED_TESTS=1 node --import tsx --test \
+  --test-name-pattern='BatchMatmul-038' tests/controlled.integration.test.ts
+```
+
+离线测试使用合成任务、Pi 假模型或本地流式 HTTP、编译器与设备进程替身。YAML 编译器、worker、Pi 工具、bridge、打包器和共享评分代码均实际执行。模拟成绩留在测试临时目录。
+
+**仍需真机验证**的项目包括 Qwen BF16 权重及服务端模板效果、实际用量、CANN 编译和装载、设备输入与同步观测、单因素对照和干净重建全测。离线结果仅验证控制流程。取得真机后，用相同整题预算单独比较从零开发和失败快照修复，记录全过、误拦、回归和成本。

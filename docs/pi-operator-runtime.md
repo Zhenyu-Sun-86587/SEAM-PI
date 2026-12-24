@@ -2,6 +2,8 @@
 
 工作流和自主版各自构建并运行 Pi，统一用 [eval](../src/eval/) 评测。修改一边的 Agent Loop、工具或模型依赖，无需重建另一边。评测器可以脱离 Pi 运行。
 
+Workflow 的 [Controlled 定义](../src/workflow/npu_kernelbench_controlled.yaml)由 `--workflow controlled` 选用，通过顶层分流执行每题的证据判断与预算检查。下文的 P3 修复循环只适用于默认定义。Controlled 的独立复验、工具权限与决策记录见[使用说明](controlled-operator.md)。
+
 ![Pi 算子依赖和 KernelBench 阶段转移](pi-operator-flow.svg)
 
 ## 每种策略从自己的目录加载 Pi

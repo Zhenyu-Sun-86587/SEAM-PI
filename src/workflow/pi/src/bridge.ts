@@ -2,7 +2,14 @@ import { resolve } from 'node:path'
 import { runProcess } from './process.js'
 import type { Data, Execution, Handler, Result } from './types.js'
 
+export const controlledOperations = new Set([
+  'controlled_init', 'controlled_review', 'controlled_pack', 'controlled_compile',
+  'controlled_fast', 'controlled_diagnose', 'controlled_baseline', 'controlled_full',
+  'controlled_verify', 'controlled_independent', 'controlled_finish',
+])
+
 export const operatorOperations = new Set([
+  ...controlledOperations,
   'operator_task_validate', 'operator_runtime_detect', 'operator_runtime_configure',
   'operator_artifact_initialize', 'operator_artifact_pack', 'operator_artifact_validate',
   'operator_kernelbench_eval', 'operator_evaluation_classify', 'operator_trace_summary',
@@ -26,7 +33,11 @@ export class DomainBridge {
   builtin: Handler = async execution => {
     const operation = execution.phase.operation ?? execution.phase.params?.operation
     if (!operatorOperations.has(String(operation))) throw new Error(`Builtin not migrated: ${String(operation)}`)
+    if (controlledOperations.has(String(operation))) throw new Error('Controlled operations require a task controller')
     return await this.call('builtin', execution) as unknown as Result
+  }
+  controlled(execution: Execution, operation: string, input: Data): Promise<Data> {
+    return this.call('controlled', { ...execution, input }, { operation })
   }
   async render(execution: Execution): Promise<string> {
     const response = await this.call('render', execution, { agent_skills: this.options.agentSkills?.[execution.phase.agent ?? ''] ?? {} })

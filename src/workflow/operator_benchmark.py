@@ -609,6 +609,7 @@ def detect_operator_runtime(
     *,
     kernelbench_root: str | Path,
     target_soc: str,
+    probe_in_root: bool = False,
 ) -> dict[str, Any]:
     """Collect deterministic runtime facts before an operator is generated."""
     root = Path(kernelbench_root).expanduser().resolve()
@@ -626,6 +627,7 @@ def detect_operator_runtime(
         try:
             completed = subprocess.run(
                 command,
+                cwd=root if probe_in_root else None,
                 text=True,
                 capture_output=True,
                 timeout=15,

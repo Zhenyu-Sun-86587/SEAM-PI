@@ -1,0 +1,892 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { appendFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { join, relative } from 'node:path'
+import type { ControlledAgent, PiModel } from '../pi-agent.js'
+import type { Data, Execution, Handler, Result } from '../types.js'
+import { controlledOperations, type DomainBridge } from '../bridge.js'
+import { Exhausted, TaskBudget, type Limits } from './budget.js'
+import { bad, belongsTo, caseDelta, comparable, compare, failedSignature, fullPass, matchesRegression, mismatchedInputs, valid,
+  type Observation, type Regression, type Row, type Trial, type Version, type Comparison } from './evidence.js'
+import { pageText, readFileIn, restrictedTools, roleTools, sourceInventory, sourcePath, workspaceTool } from './tools.js'
+
+type Route = 'init' | 'plan' | 'develop' | 'oracle' | 'pack' | 'compile' | 'fast' | 'full' | 'verify' |
+  'diagnose' | 'baseline' | 'independent' | 'finish'
+type Terminal = 'complete' | 'failed' | 'blocked'
+interface Pause { version: string; candidate_sha256: string; uuid: string; evidence: string[]; reason: string }
+interface Conflict { failed: Observation; other: Observation; uuid: string }
+interface Commission { id: string; question: string; criterion: string; version?: string; evidence: string[] }
+interface ProbeResponse { records: Observation[]; selection?: Data; unsupported?: string }
+interface Failure {
+  signature: string
+  version: Version
+  record: Observation
+  supplement?: Observation
+  details: Set<string>
+}
+const clip = (data: unknown, limit = 4000) => JSON.stringify(data ?? null).slice(0, limit)
+const string = (value: unknown) => typeof value === 'string' ? value.trim() : ''
+const list = (value: unknown) => Array.isArray(value) ? value : []
+const short = (record: Observation) => ({
+  id: record.id, kind: record.kind, status: record.status, exit_code: record.exit_code,
+  summary: record.summary, diagnostic: record.diagnostic, stderr: record.stderr,
+  failures: record.rows && bad(record).slice(0, 4), selection: record.selection, error_lookup: record.error_lookup,
+})
+
+/** One instance per leased run. Only the host changes routes, permissions or acceptance. */
+export class ControlledTask {
+  private readonly root: string
+  private readonly budget: TaskBudget
+  private execution!: Execution
+  private route: Route = 'init'
+  private outcome?: Terminal
+  private reason = 'start'
+  private recovery?: string
+  private sessions: Record<string, string> = {}
+  private readonly fresh = new Set<string>()
+  private readonly compactOnRebuild = new Set<string>()
+  private algorithm = 1
+  private card!: Data
+  private ids: string[] = []
+  private readonly evidence = new Map<string, unknown>()
+  private readonly versions = new Map<string, Version>()
+  private readonly comparisons = new Map<string, Comparison>()
+  private readonly observations = new Map<string, Observation>()
+  private readonly currentCases = new Map<string, Observation>()
+  private readonly lastCases = new Map<string, Row>()
+  private priorCases = new Map<string, Row>()
+  private readonly counterexamples = new Set<string>()
+  private readonly commissions = new Set<string>()
+  private readonly repaired = new Set<string>()
+  private readonly settledFixes = new Set<string>()
+  private readonly excluded = new Set<string>()
+  private readonly newExclusions = new Set<string>()
+  private readonly failures: Failure[] = []
+  private current?: Version
+  private previous?: Version
+  private compiled?: Observation
+  private fast?: Observation
+  private primary?: Observation
+  private verification?: Observation
+  private independentCheck?: Observation
+  private inputBaseline?: Observation
+  private best?: { version: Version; evaluation: string; passed: number; total: number }
+  private pause?: Pause
+  private readonly conflicts: Conflict[] = []
+  private pending?: { result: Observation; uuid: string; conflicting?: Observation; reason: string }
+  private commission?: Commission
+  private consultation?: Data
+  private plan?: Data
+  private submission?: Data
+  private report: Data = {}
+  private refs: string[] = []
+  private readonly regressions = new Map<string, Regression>()
+  private readonly regressionChecks = new Map<string, Observation>()
+  private readonly riskyCandidates = new Set<string>()
+  private observedRisk?: string
+  private risk = false
+  private published?: string
+  private serial = 0
+  constructor(private readonly runId: string, private readonly workspace: string, directory: string,
+              private readonly bridge: DomainBridge, limits?: Partial<Limits>) {
+    this.root = join(directory, 'controlled')
+    this.budget = new TaskBudget(limits)
+  }
+  private state() {
+    return { route: this.route, version: this.current?.id, candidate_sha256: this.current?.candidate_sha256,
+      source_sha256: this.current?.source_sha256, paused: !!this.pause, pause: this.pause,
+      pending_conflicts: this.conflicts.length ? this.conflicts.map(c => ({ uuid: c.uuid, evidence: [c.failed.id, c.other.id] })) : undefined,
+      input_risk: this.risk, input_risk_evidence: this.observedRisk,
+      can_edit: !this.pause && this.route === 'develop', outcome: this.outcome,
+      commission: this.commission?.id, budget: this.budget.remaining() }
+  }
+  private async log(event: string, before: Data, details: Data = {}) {
+    const after = this.state()
+    const entry = { seq: ++this.serial, run_id: this.runId, event, reason: this.reason, before, after,
+      sessions: this.sessions, evidence: this.refs, allowed_next: this.outcome ? [] : [this.route],
+      budget: after.budget, ...details }
+    await appendFile(join(this.root, 'decisions.jsonl'), JSON.stringify(entry) + '\n', { mode: 0o600 })
+  }
+  private async authority(extra: Data = {}) {
+    const target = join(this.root, 'authority.json')
+    const value = { run_id: this.runId, ...this.state(), ...extra }
+    await writeFile(target + '.tmp', JSON.stringify(value), { mode: 0o600 })
+    await rename(target + '.tmp', target)
+  }
+  private go(route: Route, reason: string, refs = this.refs) {
+    this.route = route
+    this.reason = reason
+    this.refs = refs
+  }
+  private stop(outcome: Exclude<Terminal, 'complete'>, reason: string, recovery?: string) {
+    this.outcome = outcome
+    this.recovery = recovery
+    this.go('finish', reason)
+  }
+  private async save(id: string, value: unknown) {
+    this.evidence.set(id, value)
+    await writeFile(join(this.root, 'records', id + '.json'), JSON.stringify(value, null, 2), { flag: 'wx', mode: 0o600 })
+  }
+  private async call<T>(operation: string, input: Data, signal = this.execution.signal): Promise<T> {
+    if (['pack', 'publish', 'rollback', 'verify'].includes(operation) && this.pause) throw new Error('Official writes paused')
+    const { scope } = this.execution
+    const state = { phase_1_5_operator_runtime_configure: scope.state.phase_1_5_operator_runtime_configure }
+    const execution = { ...this.execution, signal, scope: { ...scope, state } }
+    return await this.bridge.controlled(execution, operation, input) as T
+  }
+  private requireVersion() {
+    if (!this.current) throw new Error('No current frozen version')
+    return this.current
+  }
+  private invalidate() {
+    if (this.current) this.previous = this.current
+    this.current = this.compiled = this.fast = this.primary = this.verification = this.independentCheck = this.inputBaseline = undefined
+    this.currentCases.clear()
+    this.regressionChecks.clear()
+    this.consultation = undefined
+    this.refs = []
+    this.report = {}
+    this.excluded.clear()
+    this.risk = !!this.observedRisk
+  }
+  private async init() {
+    const state = this.execution.scope.state
+    const p0 = state.phase_0_operator_env_detect as Data
+    const p1 = state.phase_1_operator_runtime_detect as Data | undefined
+    const config = state.phase_1_5_operator_runtime_configure as Data | undefined
+    if (p0?.framework_execution_status !== 'success' || !p0.validation_passed) {
+      return this.stop('blocked', 'invalid_task', clip(p0))
+    }
+    if (p1?.framework_execution_status !== 'success' || !['ready', 'warning'].includes(String(p1.runtime_status))
+        || p1.npu_available !== true || !Number.isSafeInteger(p1.device_count) || Number(p1.device_count) < 1
+        || p1.kernelbench_available !== true || list(p1.blocking_issues).length
+        || config?.framework_execution_status !== 'success' || config.configuration_status !== 'ready' ||
+        list(config.remaining_blocking_issues).length || !config.environment_file) {
+      this.refs = ['phase_1_operator_runtime_detect', 'phase_1_5_operator_runtime_configure']
+      return this.stop('blocked', 'runtime_unavailable', clip({ issues: p1?.blocking_issues, error: p1?.error, config: config?.error }))
+    }
+    this.card = JSON.parse(await readFile(join(this.root, 'card.json'), 'utf8'))
+    this.ids = this.card.order as string[]
+    this.evidence.set('card', this.card)
+    this.evidence.set('research', JSON.parse(await readFile(join(this.root, 'research.json'), 'utf8')))
+    this.evidence.set('environment', p1)
+    this.go('plan', 'task_ready', ['card', 'research', 'environment'])
+  }
+  agent(role: string, model: PiModel): ControlledAgent {
+    return {
+      tools: restrictedTools(role, (name, args, signal) => this.tool(role, name, args, signal)),
+      streamFn: this.budget.stream(role, model),
+      onUsage: async message => {
+        const before = this.state()
+        const request = this.budget.settle(message)
+        await this.log('model_request', before, { role, request, error: message.errorMessage })
+      },
+    }
+  }
+  begin(execution: Execution) {
+    if (execution.phase.id !== 'controlled_' + this.route || !['develop', 'plan', 'oracle'].includes(this.route)) {
+      throw new Error('Unexpected Controlled model phase')
+    }
+    const oracle = this.route === 'oracle'
+    const reserve = this.budget.modelWallReserve(oracle) +
+      (this.verificationProbes() + (oracle ? this.repairProbes() : 0)) * this.budget.limits.probeSeconds
+    const signal = this.budget.signal(execution.signal, reserve)
+    this.execution = { ...execution, signal }
+    return this.execution
+  }
+  sessionKey(role: string) { return role === 'oracle' ? this.commission!.id : 'algorithm-' + this.algorithm }
+  async sessionChanged(role: string, id: string, reason: string) {
+    const before = this.state()
+    const previous = this.sessions[role]
+    this.sessions[role] = id
+    this.fresh.add(role)
+    if (reason === 'window') this.compactOnRebuild.add(role)
+    await this.log('session', before, { role, previous, reason })
+  }
+  async render(execution: Execution) {
+    const role = execution.phase.agent!
+    let brief: Data
+    const fresh = this.fresh.delete(role)
+    if (role === 'oracle') {
+      const ticket = this.commission!
+      brief = { ...ticket, facts: this.report, excluded: [...this.excluded], scope: 'this commission only',
+        available_snapshot: this.current?.id, budget: this.budget.remaining(), task: this.card.name }
+    } else {
+      const files = await sourceInventory(this.workspace)
+      const sources: Record<string, string> = {}
+      let space = Math.min(24000, Math.floor(this.budget.limits.window / 3))
+      if (fresh) for (const file of files) {
+        if (space <= 0) break
+        sources[file] = (await readFileIn(this.workspace, file)).slice(0, space)
+        space -= sources[file]!.length
+      }
+      const { cases, order, ...contract } = this.card
+      const data = this.evidence.get('research') as Data
+      brief = { run_id: this.runId, ...this.state(), reason: this.reason, evidence: this.refs,
+        task: this.card.name, source_files: files, sources, current_plan: this.plan, submission: this.submission,
+        counterexamples: [...this.counterexamples], excluded: [...this.excluded],
+        regressions: [...this.regressions.values()].map(({ uuid, direction, trial, comparison }) => {
+          const { seed, input_sha256, input_source, device } = trial.rows.find(r => r.uuid === uuid)!
+          return { uuid, direction, comparison, trial: trial.id, order: trial.order, sync: 'async', seed, input_sha256, input_source, device }
+        }),
+        observations: this.report, consultation: this.consultation, decisions_pending: this.reason,
+        ...(fresh || this.route === 'plan' ? {
+          specification: contract, workloads: order, first_case: (cases as Data)[this.ids[0]!],
+          reference_sample: data.reference, knowledge: clip(data.knowledge, 7000),
+          environment: clip(this.evidence.get('environment'), 1800),
+          originals: ['card', 'research', 'environment'],
+        } : {}),
+      }
+    }
+    if (this.compactOnRebuild.delete(role)) {
+      // Preserve the full role-specific handoff behind the same evidence ACL.
+      // Clipping limits previews only. The provider counts the final request.
+      const original = 'brief-' + randomUUID()
+      await this.save(original, structuredClone(brief))
+      if (role === 'oracle') this.commission!.evidence.push(original)
+      const { window, generation } = this.budget.limits
+      const limit = Math.max(256, Math.min(4096, Math.floor((window - generation) / 8)))
+      const essential = ['pause', 'paused', 'budget', 'version', 'candidate_sha256', 'reason', 'scope']
+      for (const [key, value] of Object.entries(brief)) {
+        if (value === undefined || essential.includes(key)) continue
+        const text = JSON.stringify(value)
+        if (text.length > limit) brief[key] = { preview: text.slice(0, limit), truncated: true }
+      }
+      brief.original_brief = original
+      brief.retrieval = 'Use evidence with original_brief and offset for the full handoff. Read files in pages.'
+    }
+    return this.bridge.render({ ...execution, input: { brief } })
+  }
+  private async original(role: string, args: Data) {
+    const id = string(args.id)
+    if (role === 'oracle' && !this.commission?.evidence.includes(id)) throw new Error('Evidence not in this commission')
+    if (!this.evidence.has(id)) throw new Error('Unknown evidence ID')
+    const value = this.evidence.get(id) as Data
+    const file = string(args.file)
+    if (!file) return pageText(JSON.stringify(value, null, 2), args)
+    const version = this.versions.get(id)
+    if (version && sourcePath(file)) return pageText(await readFileIn(version.snapshot, file), args)
+    const paths = value.artifacts as Record<string, string> | undefined
+    if (!paths || !Object.hasOwn(paths, file)) throw new Error('Unknown evidence file')
+    return pageText(await readFileIn(this.root, relative(this.root, paths[file]!)), args)
+  }
+  private authorize(role: string, name: string, signal: AbortSignal) {
+    signal.throwIfAborted()
+    this.execution.signal.throwIfAborted()
+    this.budget.checkUsage(role === 'oracle')
+    if (this.outcome || !roleTools[role]?.includes(name) || this.execution.phase.agent !== role ||
+        this.execution.phase.id !== 'controlled_' + this.route) throw new Error('Tool outside authorized role')
+    if (['write', 'edit'].includes(name) && (this.pause || this.route !== 'develop')) throw new Error('Official edits paused or not authorized')
+  }
+  private async tool(role: string, name: string, args: Data, signal: AbortSignal) {
+    const before = this.state()
+    const argsSummary = { role, name, path: args.path, uuid: args.uuid, id: args.id }
+    const authorize = () => this.authorize(role, name, signal)
+    try {
+      authorize()
+      let result: unknown
+      if (['read', 'edit', 'write'].includes(name)) {
+        result = await workspaceTool(this.workspace, name, args, authorize)
+        if (name !== 'read') {
+          this.invalidate()
+          await this.authority()
+        }
+      } else if (name === 'evidence') result = await this.original(role, args)
+      else if (name === 'lookup') {
+        const id = 'lookup-' + randomUUID()
+        const answer = await this.call<Data>('lookup', { queries: [{ mode: args.mode, query: args.query }] }, signal)
+        await this.save(id, answer)
+        result = { id, ...answer }
+      } else if (name === 'compare_runs' || name === 'replay') {
+        result = await this.experiment(role, name, args, signal)
+      } else throw new Error('Tool unavailable')
+      await this.log('tool', before, argsSummary)
+      return result
+    } catch (error) {
+      await this.log('denied', before, { ...argsSummary, reason: String(error) })
+      throw error
+    }
+  }
+  private repairProbes() {
+    return this.regressions.size + this.conflicts.length + Number(!!this.pause)
+  }
+  private verificationProbes() {
+    if (!this.risk) return 0
+    // Reserve a same-device baseline when full Eval does not attest the input
+    // bytes. Never substitute the configured seed for a measured fingerprint.
+    const known = new Set<string>()
+    for (const run of [this.primary, this.verification]) {
+      for (const row of run?.rows ?? []) if (row.seed !== null && row.input_sha256) known.add(row.uuid)
+    }
+    return known.size === this.ids.length ? 1 : 2
+  }
+  private async probes(kind: string, params: Data, count = 1, oracle = false, signal = this.execution.signal) {
+    const version = this.requireVersion()
+    const response = await this.budget.measure(kind === 'independent' ? 'independent' : 'probe', count, oracle, signal,
+      (timeout, deadline) => this.call<ProbeResponse>(kind, { ...params, timeout, version }, deadline),
+      { investigation: kind === 'compare' || kind === 'replay', verificationProbes: this.verificationProbes(),
+        repairProbes: this.repairProbes() })
+    for (const record of response.records) await this.record(record)
+    return response
+  }
+  private async experiment(role: string, name: string, args: Data, signal: AbortSignal) {
+    const version = this.requireVersion()
+    const uuid = string(args.uuid)
+    const priorRefs = this.refs
+    if (!this.ids.includes(uuid)) throw new Error('Unknown workload UUID')
+    if (role === 'oracle' && this.commission?.version !== version.id) throw new Error('Stale commission')
+    const reference = this.pause?.uuid === uuid ? this.observations.get(this.pause.evidence[0]!) : this.currentCases.get(uuid)
+    const required_device = reference?.rows.find(r => r.uuid === uuid)?.device
+    if (name === 'replay') {
+      const response = await this.probes('replay', { required_device, trials: [{ uuids: [uuid], sync: args.sync }] }, 1, false, signal)
+      this.observe(response.records, true)
+      this.refs = [...new Set([...priorRefs, ...response.records.map(r => r.id)])]
+      await this.authority()
+      return response.records.map(record => ({ ...short(record), pause: this.pause }))
+    }
+    if (!string(args.prediction) || !string(args.falsifier)) throw new Error('Prediction and falsifier are required')
+    const trials: Trial[] = []
+    const factor = string(args.factor)
+    const id = 'comparison-' + randomUUID()
+    const repeats = Number(args.repeats ?? 2)
+    const order = reference && reference.order.indexOf(uuid) > 0 ? reference.order : this.ids
+    if (factor === 'order' && order.indexOf(uuid) < 1) throw new Error('No preceding workload in public order')
+    const movedFirst = factor === 'order' ? [uuid, ...order.filter(id => id !== uuid)] : [uuid]
+    for (let i = 0; i < repeats; i++) {
+      trials.push({ uuids: factor === 'order' ? order : [uuid], sync: 'async' },
+        { uuids: movedFirst, sync: factor === 'blocking' ? 'blocking' : 'async', independent: factor === 'inputs' })
+    }
+    await this.log('prediction', this.state(), { role, id, ...args, trials: trials.length })
+    const response = await this.probes('compare', { trials, required_device }, trials.length, role === 'oracle', signal)
+    const result = compare(id, version, args, trials, response.records)
+    this.observe(response.records, true)
+    await this.authority()
+    if (this.pause) result.applies_to_pause = this.matchesPause(result, this.pause)
+    this.comparisons.set(id, result)
+    if (result.eliminated && result.applies_to_pause !== false && !this.excluded.has(result.eliminated)) {
+      this.excluded.add(result.eliminated)
+      this.newExclusions.add(result.eliminated)
+    }
+    this.refs = [...new Set([...priorRefs, id])]
+    if (role === 'oracle') this.commission!.evidence.push(id, ...result.evidence)
+    await this.save(id, result)
+    await this.log('comparison', this.state(), { role, id, stable: result.stable,
+      applies_to_pause: result.applies_to_pause, eliminated: result.eliminated })
+    return { ...result, pause: this.pause }
+  }
+  private noteInputRisk(id: string) {
+    // Evidence of actual aliasing survives resubmission, rollback and repairs.
+    this.observedRisk ??= id
+    this.risk = true
+  }
+  private async record(record: Observation) {
+    if (record.mode === 'probe' && record.rows.some(r => r.library_sha256 &&
+        r.library_sha256 !== this.compiled?.built_library_sha256)) record.status = 'library_mismatch'
+    await this.save(record.id, record)
+    if (!belongsTo(this.requireVersion(), record)) throw new Error('Evaluation is not for the current frozen candidate')
+    this.observations.set(record.id, record)
+    if (record.input_risk || record.kind === 'compare' && valid(record) && bad(record).some(r => r.independent_inputs)) {
+      this.noteInputRisk(record.id)
+    }
+    this.refs = [record.id]
+  }
+  private delegate(question: string, criterion: string, key: string) {
+    if (!question || !criterion || this.commissions.has(key)) {
+      this.go('develop', 'no_new_investigation', this.refs)
+      return
+    }
+    this.commissions.add(key)
+    this.budget.beginCommission()
+    // A previous ticket, its answer, private handoff and predictions are never
+    // delegated. Share only the current snapshot and its raw observations.
+    const evidence = new Set(['card'])
+    if (this.current) {
+      evidence.add(this.current.id)
+      for (const ref of [...this.refs, ...(this.pause?.evidence ?? [])]) {
+        for (const id of this.comparisons.get(ref)?.evidence ?? [ref]) {
+          const record = this.observations.get(id)
+          if (record && belongsTo(this.current, record)) evidence.add(id)
+        }
+      }
+    }
+    this.commission = { id: 'commission-' + randomUUID(), question, criterion, version: this.current?.id,
+      evidence: [...evidence] }
+    this.go('oracle', 'independent_investigation')
+  }
+  private async review() {
+    const response = this.execution.scope.state.response as Data
+    if (response.framework_execution_status !== 'success') {
+      const reason = string(response.reason) || string(response.error) || string(response.failure_kind)
+      const exhausted = /budget|context_full|wall time|TimeoutError/.test(reason) || response.failure_kind === 'phase_timeout'
+      if (this.route === 'oracle' && exhausted) {
+        this.commission = undefined
+        this.consultation = { verdict: 'unresolved', reason }
+        if (this.pause?.reason === 'comparison_pending') return this.go('baseline', 'need_comparable_baseline')
+        return this.go('develop', 'commission_budget_exhausted')
+      }
+      if (/controlled_context_full/.test(reason)) return this.stop('failed', 'context_window_exceeded', 'Increase the window for the compact handoff: ' + reason)
+      if (exhausted) return this.stop('failed', 'budget_exhausted', reason)
+      const external = response.failure_kind === 'runtime_turn_failed' || response.failure_kind === 'phase_timeout'
+      return this.stop(external ? 'blocked' : 'failed', external ? 'model_unavailable' : 'no_verifiable_solution', reason)
+    }
+    this.budget.checkUsage(this.route === 'oracle')
+    if (this.route === 'plan') {
+      this.plan = response
+      const symbols = list(response.symbols).filter(s => typeof s === 'string' && s.trim()).slice(0, 12)
+      const queries = symbols.map(query => ({ mode: 'symbol', query, conditions: { algorithm: response.algorithm, precision: response.precision } }))
+      const declarations = queries.length ? await this.call<Data>('lookup', { queries }) : {}
+      const id = 'plan-' + randomUUID()
+      this.report = { declarations, task: this.card.name }
+      await this.save(id, this.report)
+      return this.go('develop', 'implement_plan', [id])
+    }
+    if (this.route === 'oracle') {
+      const commission = this.commission!
+      const ids = list(response.evidence)
+      const stale = commission.version !== this.current?.id || ids.some(id => !commission.evidence.includes(id)) ||
+        (response.verdict !== 'unresolved' && !ids.length)
+      this.consultation = stale ? { verdict: 'unresolved', reason: 'stale or unreferenced advice' } : response
+      await this.save(commission.id, { commission, response, stale })
+      this.commission = undefined
+      if (this.pause?.reason === 'comparison_pending') return this.go('baseline', 'need_comparable_baseline', [...this.refs, commission.id])
+      return this.go('develop', stale ? 'rejected_advice' : 'investigation_returned', [...this.refs, commission.id])
+    }
+    if (this.route !== 'develop') throw new Error('Unexpected response')
+    if (response.action === 'stop') return this.stop('failed', 'no_verifiable_solution', string(response.reason) || 'Review the remaining counterexamples')
+    if (this.pause?.reason === 'comparison_pending') return this.go('baseline', 'need_comparable_baseline')
+    if (response.action === 'consult') {
+      return this.delegate(string(response.question), string(response.criterion),
+        'question:' + string(response.question).toLowerCase() + ':' + this.current?.implementation_sha256)
+    }
+    if (response.action === 'replan') {
+      this.algorithm++
+      this.newExclusions.clear()
+      return this.go('plan', 'algorithm_change')
+    }
+    if (response.action === 'resume') return this.resume(response)
+    if (this.pause) return this.go('develop', 'paused_submission_rejected')
+    if (response.action === 'rollback') {
+      const target = [...this.versions.values()].find(v => v.candidate_sha256 === response.candidate_sha256)
+      if (!target) return this.go('develop', 'unknown_rollback_target')
+      await this.authority({ route: 'rollback', target: target.id })
+      await this.call('rollback', { version: target })
+      this.invalidate()
+      if (response.incompatible === true) this.algorithm++
+      return this.go('develop', 'rollback_requires_revalidation', [target.id])
+    }
+    if (response.action !== 'submit') throw new Error('Unrecognized developer action')
+    this.submission = response
+    this.go('pack', 'source_submitted')
+  }
+  private matchesPause(comparison: Comparison, lock: Pause) {
+    const original = this.observations.get(lock.evidence[0]!)
+    const contrast = this.observations.get(comparison.evidence[0]!)
+    const failed = original?.rows.find(row => row.uuid === lock.uuid)
+    const reproduced = contrast?.rows.find(row => row.uuid === lock.uuid)
+    if (comparison.factor === 'order' && (!original || !contrast || original.rows.length !== contrast.rows.length ||
+        !original.rows.every((row, i) => comparable(row, contrast.rows[i]!) && row.sync === contrast.rows[i]!.sync))) return false
+    return lock.reason === 'conflicting_observations' && comparison.version_id === this.current?.id && lock.version === this.current?.id &&
+      comparison.candidate_sha256 === lock.candidate_sha256 && comparison.uuid === lock.uuid &&
+      !!failed && !!reproduced && comparable(failed, reproduced) && failed.sync === reproduced.sync &&
+      failed.status === reproduced.status && failed.phase === reproduced.phase
+  }
+  private resume(response: Data) {
+    const lock = this.pause
+    const comparison = this.comparisons.get(string(response.evidence_id))
+    const regression = response.regression as Data | undefined
+    if (!lock || !comparison || !this.matchesPause(comparison, lock) || response.candidate_sha256 !== lock.candidate_sha256 ||
+        !comparison.comparable || !comparison.stable || !comparison.eliminated ||
+        !comparison.fix_direction || response.fix_direction !== comparison.fix_direction || !string(response.repair) ||
+        regression?.uuid !== lock.uuid || regression?.sync !== 'async') return this.go('develop', 'resume_evidence_insufficient')
+    const trial = this.observations.get(comparison.evidence[0]!)!
+    const key = JSON.stringify([lock.uuid, trial.order, trial.rows[0]!.device, trial.rows.map(row => row.input_sha256)])
+    this.regressions.set(key, { uuid: lock.uuid, direction: comparison.fix_direction, trial, comparison: comparison.id })
+    this.report = { ...this.report, repair: response.repair, regression, comparison: comparison.id }
+    this.release('controlled_contrast_authorized', [...lock.evidence, comparison.id])
+  }
+  private async pack() {
+    if (this.pause) throw new Error('Paused candidate cannot be replaced')
+    this.invalidate()
+    const result = await this.call<{ version?: Version; error?: string }>('pack', { previous: this.previous })
+    if (!result.version) {
+      this.report = { pack_error: result.error }
+      return this.go('develop', 'pack_rejected', [])
+    }
+    const version = result.version
+    if (version.task_sha256 !== this.card.task_sha256 || version.run_id !== this.runId) throw new Error('Wrong task snapshot')
+    this.current = version
+    this.priorCases = new Map(this.lastCases)
+    this.versions.set(version.id, version)
+    await this.save(version.id, version)
+    if (this.submission?.input_risk === true || version.input_risk) this.riskyCandidates.add(version.candidate_sha256)
+    this.risk = !!this.observedRisk || this.riskyCandidates.has(version.candidate_sha256)
+    this.report = { changes: version.changes }
+    this.go('compile', 'candidate_frozen', [version.id])
+  }
+  private async compile() {
+    const version = this.requireVersion()
+    const result = await this.budget.measure('compile', 1, false, this.execution.signal, (timeout, signal) =>
+      this.call<Observation>('compile', { version, timeout }, signal), { verificationProbes: this.verificationProbes() })
+    await this.record(result)
+    this.compiled = result
+    this.report = { changes: version.changes, ...short(result) }
+    if (result.status === 'unsupported') {
+      if (this.regressions.size) return this.stop('blocked', 'regression_unavailable', 'Restore the diagnostic builder')
+      return this.go('full', 'diagnostic_build_unsupported')
+    }
+    if (result.status !== 'completed' || !result.built_library_sha256) {
+      if (result.exit_code === 124) return this.stop('failed', 'budget_exhausted', 'Compiler timed out')
+      return this.repair(result)
+    }
+    this.go('fast', 'build_succeeded')
+  }
+  private updateCases(result: Observation) {
+    const delta = caseDelta(this.ids, result, this.priorCases)
+    const neighbors = bad(result).slice(0, 4).map(failure => {
+      const passing = result.rows.filter(row => row.status === 'PASSED')
+      const neighbor = passing.sort((a, b) => Math.abs(a.position - failure.position) - Math.abs(b.position - failure.position))[0]
+      return { failure: failure.uuid, passing: neighbor?.uuid,
+        case: neighbor && (this.card.cases as Data)[neighbor.uuid] }
+    })
+    this.report = { changes: this.current?.changes, ...short(result), delta, neighbors }
+    if (!valid(result)) return
+    for (const row of result.rows) {
+      const previous = this.lastCases.get(row.uuid)
+      if (row.status !== 'PASSED') {
+        this.counterexamples.add(row.uuid)
+        this.repaired.delete(row.uuid)
+        this.settledFixes.delete(row.uuid)
+      } else if (this.counterexamples.has(row.uuid) && previous?.status === 'PASSED') {
+        this.repaired.add(row.uuid)
+      }
+      this.lastCases.set(row.uuid, row)
+    }
+  }
+  private async runFast() {
+    // The representative set can reorder or omit the very predecessors that
+    // caused the failure. Replay each committed trial in its own clean process.
+    for (const [key, { uuid, trial, comparison }] of this.regressions) {
+      const { records } = await this.probes('regression', {
+        required_device: trial.rows[0]!.device, trials: [{ uuids: trial.order, sync: 'async' }],
+      })
+      const check = records[0]
+      this.refs = [comparison, trial.id, ...records.map(r => r.id)]
+      if (!check || check.status === 'unsupported') {
+        return this.stop('blocked', 'regression_unavailable', 'Restore the diagnostic runner')
+      }
+      if (records.length !== 1 || !matchesRegression(trial, check, this.compiled?.built_library_sha256)) {
+        return this.stop('blocked', 'missing_async_regression', 'Repeat the failing order, device and async inputs on the rebuilt library: ' + uuid)
+      }
+      this.regressionChecks.set(key, check)
+      this.updateCases(check)
+      this.observe([check])
+      if (this.pause) return
+      if (bad(check).length) return this.failure(check)
+    }
+    const failures = [...new Set([...this.counterexamples, ...[...this.regressions.values()].map(r => r.uuid)])]
+    const passed = [...this.lastCases.values()].filter(row => row.status === 'PASSED').map(row => row.uuid)
+    const branches = [...list(this.submission?.branches), ...list(this.plan?.branches)]
+    const { records, selection } = await this.probes('fast', { failures, passed, branches })
+    const result = records[0]
+    if (!result || result.status === 'unsupported') {
+      if (this.regressions.size) return this.stop('blocked', 'regression_unavailable', 'Restore the diagnostic runner')
+      return this.go('full', 'fast_unsupported')
+    }
+    this.fast = result
+    this.refs = [result.id, ...[...this.regressionChecks.values()].map(r => r.id)]
+    this.updateCases(result)
+    this.report.selection = selection
+    if (!valid(result)) {
+      if (this.regressions.size || result.status === 'library_mismatch') return this.stop('blocked', 'invalid_fast_evidence', 'Rebuild the diagnostic library')
+      return this.go('full', 'fast_inconclusive')
+    }
+    this.observe([result])
+    if (this.pause) return
+    if (bad(result).length) return this.failure(result)
+    this.go('full', 'fast_pass_is_diagnostic')
+  }
+  private failure(result: Observation) {
+    const failed = bad(result)
+    const missing = failed.find(r => r.status === 'INCORRECT_NUMERICAL' && !r.error_details && !r.log)
+    if (missing && this.compiled?.status === 'completed') {
+      this.pending = { result, uuid: missing.uuid, reason: 'missing_error_details' }
+      return this.go('diagnose', 'request_coordinate_and_both_values')
+    }
+    this.repair(result)
+  }
+  private repair(record: Observation, supplement?: Observation) {
+    const version = this.requireVersion()
+    const signature = failedSignature(record)
+    const previous = this.failures.at(-1)
+    const repeated = previous?.signature === signature
+    const cycle = !repeated && this.failures.at(-2)?.signature === signature
+    const matching = repeated ? previous : cycle ? this.failures.at(-2) : undefined
+    const changed = previous && previous.version.implementation_sha256 !== version.implementation_sha256
+    const currentRows = record.rows ?? []
+    const passedCompile = previous?.record.mode === 'compile' && record.mode !== 'compile'
+    const advanced = passedCompile || currentRows.some(row => row.phase === 'correctness' &&
+      previous?.record.rows?.some(last => last.uuid === row.uuid && ['runtime', 'candidate', 'compile'].includes(last.phase)))
+    const stable = [...this.repaired].filter(id => !this.settledFixes.has(id))
+    for (const id of stable) this.settledFixes.add(id)
+    const eliminated = [...this.newExclusions]
+    this.newExclusions.clear()
+    const progress = advanced || stable.length > 0 || !!eliminated.length
+    const details = new Set(currentRows.filter(r => r.error_details).map(r => r.uuid))
+    for (const extra of supplement?.rows ?? []) {
+      if (extra.error_details && currentRows.some(r => comparable(r, extra) && r.status === extra.status && r.phase === extra.phase)) {
+        details.add(extra.uuid)
+      }
+    }
+    const newDetails = [...details].some(uuid => !matching?.details.has(uuid))
+    const reason = passedCompile ? 'advanced_past_compile' : repeated || cycle ? 'repeat_reviewed' : 'repair_in_session'
+    this.report.progress = { signature, repeated, cycle, changed, advanced, stable_fixes: stable, eliminated, newDetails, progress }
+    this.failures.push({ signature, version, record, supplement, details })
+    if (changed && (repeated || cycle) && !progress && !newDetails) {
+      this.refs = [...new Set([...this.refs, previous.record.id, ...(previous.supplement ? [previous.supplement.id] : [])])]
+      const key = cycle ? 'cycle:' + [previous.signature, signature].sort().join('|') : 'repeat:' + signature
+      if (!this.commissions.has(key)) {
+        return this.delegate('Which observation distinguishes the remaining causes of ' + signature + '?',
+          'Use a minimal discriminating check. Return evidence or the next test. No score-based inference.', key)
+      }
+    }
+    this.go('develop', reason)
+  }
+  private observe(records: Observation[], inTool = false) {
+    for (const record of records) {
+      if (!valid(record)) continue
+      for (const row of record.rows) {
+        // Intentional input separation is checked by the independent gate.
+        if (row.independent_inputs) continue
+        const other = this.currentCases.get(row.uuid)
+        const prior = other?.rows.find(r => r.uuid === row.uuid)
+        if (other && prior && (prior.status === 'PASSED') !== (row.status === 'PASSED')) {
+          const pair = row.status === 'PASSED' ? { failed: other, other: record } : { failed: record, other }
+          this.conflict({ ...pair, uuid: row.uuid }, inTool)
+        }
+        this.currentCases.set(row.uuid, record)
+      }
+    }
+  }
+  private conflict(pair: Conflict, inTool = false) {
+    const { failed, other, uuid } = pair
+    if (this.pause) {
+      if (uuid !== this.pause.uuid && !this.conflicts.some(c => c.uuid === uuid)) this.conflicts.push(pair)
+      return
+    }
+    const v = this.requireVersion()
+    const a = failed.rows.find(r => r.uuid === uuid)!
+    const b = other.rows.find(r => r.uuid === uuid)!
+    const needsBaseline = !comparable(a, b)
+    if (needsBaseline) this.pending = { result: failed, uuid, conflicting: other, reason: 'incomparable' }
+    this.pause = { version: v.id, candidate_sha256: v.candidate_sha256, uuid,
+      evidence: [failed.id, other.id], reason: needsBaseline ? 'comparison_pending' : 'conflicting_observations' }
+    this.report.conflict = [failed, other].map(o => ({ id: o.id, order: o.order, row: o.rows.find(r => r.uuid === uuid) }))
+    // Keep the live Pi role until review so read-only tools remain usable.
+    this.go(inTool ? this.route : needsBaseline ? 'baseline' : 'develop',
+      needsBaseline ? 'need_comparable_baseline' : 'conflicting_observations', this.pause.evidence)
+  }
+  private release(reason: string, refs: string[]) {
+    this.pause = undefined
+    delete this.report.conflict
+    const next = this.conflicts.shift()
+    if (!next) return this.go('develop', reason, refs)
+    this.conflict(next)
+    this.go(this.route, reason, [...new Set([...refs, ...this.refs])])
+  }
+  private async diagnose(baseline: boolean) {
+    const pending = this.pending!
+    this.pending = undefined
+    const { result, uuid } = pending
+    const trials: Trial[] = [{ uuids: [uuid], sync: 'blocking' }]
+    if (baseline) trials.unshift({ uuids: result.order, sync: 'async' })
+    const required_device = result.rows.find(r => r.uuid === uuid)?.device ??
+      pending.conflicting?.rows.find(r => r.uuid === uuid)?.device
+    const { records } = await this.probes(baseline ? 'baseline' : 'diagnose', { trials, required_device }, trials.length)
+    this.refs = [result.id, ...(pending.conflicting ? [pending.conflicting.id] : []), ...records.map(r => r.id)]
+    this.report.supplement = records.map(short)
+    if (records.length !== trials.length || records.some(r => !valid(r))) {
+      if (baseline) return this.stop('blocked', 'baseline_unavailable', 'Restore comparable input and loaded library evidence')
+      return this.repair(result)
+    }
+    const batch = baseline ? records[0]! : result
+    const single = records.at(-1)!
+    const a = batch.rows.find(r => r.uuid === uuid)
+    const b = single.rows.find(r => r.uuid === uuid)
+    if (!a || !b || (baseline && (!comparable(a, b) || this.pause?.version !== this.current?.id ||
+        this.pause?.reason !== 'comparison_pending' || a.sync !== 'async' || b.sync !== 'blocking'))) {
+      return this.stop('blocked', 'incomparable_baseline', 'Pin library, inputs, device and seed')
+    }
+    if (a.status !== b.status || a.phase !== b.phase) {
+      if (baseline) this.pause = undefined
+      return this.conflict({ failed: batch, other: single, uuid })
+    }
+    if (baseline) {
+      this.currentCases.set(uuid, batch)
+      return this.release('incomparable_original_replaced_by_valid_baseline', this.refs)
+    }
+    this.repair(result, single)
+  }
+  private async full(verify: boolean) {
+    const version = this.requireVersion()
+    if (this.regressions.size && (!this.fast || !belongsTo(version, this.fast) || !valid(this.fast) || bad(this.fast).length ||
+        this.regressions.size !== this.regressionChecks.size ||
+        [...this.regressionChecks.values()].some(run => !belongsTo(version, run) || bad(run).length))) {
+      return this.stop('blocked', 'regression_unavailable', 'Run the required async checks before full evaluation')
+    }
+    const action = verify ? 'verify' : 'full'
+    const result = await this.budget.measure(action, 1, false, this.execution.signal, (timeout, signal) =>
+      this.call<Observation>(action, { version, timeout }, signal), { verificationProbes: this.verificationProbes() })
+    await this.record(result)
+    this.updateCases(result)
+    const passed = fullPass(version, this.ids, result)
+    if (result.status === 'blocked' || ['environment', 'reference', 'harness'].includes(result.attribution ?? '')) {
+      return this.stop('blocked', 'evaluation_unavailable', result.summary || result.attribution)
+    }
+    if (!valid(result)) return this.stop('failed', 'invalid_evaluation', 'Repeat a clean full process with every expected UUID exactly once')
+    const count = result.rows.filter(r => r.status === 'PASSED').length
+    if (!this.best || count > this.best.passed) this.best = { version, evaluation: result.id, passed: count, total: this.ids.length }
+    if (verify) {
+      if (!passed || result.id === this.primary?.id) return this.stop('failed', 'verification_failed', 'Inspect the independent rebuild and failing UUIDs')
+      this.verification = result
+      this.refs = [this.primary!.id, result.id]
+      if (this.risk) return this.go('independent', 'check_independent_inputs')
+      return this.go('finish', 'verified_twice')
+    }
+    if (!passed) {
+      if (!bad(result).length) return this.stop('failed', 'invalid_evaluation', 'Full verdict or coverage is invalid')
+      this.observe([result])
+      if (this.pause) return
+      return this.failure(result)
+    }
+    this.primary = result
+    this.go('verify', 'clean_rebuild_required')
+  }
+  private async independent() {
+    const count = this.verificationProbes()
+    const { records } = await this.probes('independent', { with_baseline: count === 2 }, count)
+    this.refs = [this.primary!.id, this.verification!.id, ...records.map(r => r.id)]
+    const record = records.at(-1)
+    if (!record || records.length !== count || records.some(run => {
+      const independent = run === record
+      return !valid(run) || run.mode !== 'probe' || run.kind !== (independent ? 'independent' : 'input_baseline') ||
+        run.rows.length !== this.ids.length || run.rows.some((r, i) => r.uuid !== this.ids[i] ||
+          r.independent_inputs !== independent || r.missing.length || r.device !== r.requested.device || r.sync !== 'async')
+    })) {
+      return this.stop('blocked', 'independent_check_unavailable', 'Provide the independent-input diagnostic runner')
+    }
+    const baselines = [this.primary!, this.verification!, ...this.regressionChecks.values()]
+    if (this.fast && valid(this.fast)) baselines.push(this.fast)
+    if (count === 2) {
+      this.inputBaseline = records[0]!
+      if (bad(this.inputBaseline).length) {
+        this.updateCases(this.inputBaseline)
+        return this.stop('failed', 'input_baseline_failed', 'Resolve the failing shared-input replay before delivery')
+      }
+      baselines.push(this.inputBaseline)
+    }
+    const mismatch = mismatchedInputs(record, baselines, this.card.seed)
+    if (mismatch.length) {
+      return this.stop('blocked', 'independent_input_mismatch', 'Reproduce the original seed and input bytes for: ' + mismatch.join(', '))
+    }
+    if (bad(record).length) {
+      this.updateCases(record)
+      return this.stop('failed', 'shared_input_false_pass', 'Repair with independent inputs and repeat both full evaluations')
+    }
+    this.independentCheck = record
+    this.go('finish', 'verified_with_independent_inputs')
+  }
+  private async finish() {
+    if (this.outcome) return
+    const version = this.requireVersion()
+    const { primary, verification } = this
+    if (this.pause || !primary || !verification || primary.id === verification.id ||
+        !fullPass(version, this.ids, primary) || !fullPass(version, this.ids, verification)) {
+      throw new Error('No pair of passing full evaluations for this version')
+    }
+    if (this.risk && (!this.independentCheck || !belongsTo(version, this.independentCheck))) {
+      throw new Error('Missing independent input verification')
+    }
+    const approvals = [primary, verification, ...this.regressionChecks.values()]
+    if (this.inputBaseline) approvals.push(this.inputBaseline)
+    if (this.independentCheck) approvals.push(this.independentCheck)
+    const record_sha256 = Object.fromEntries(approvals.map(run =>
+      [run.id, createHash('sha256').update(JSON.stringify(run, null, 2)).digest('hex')]))
+    await this.authority({ accepted: [primary.id, verification.id], input_risk: this.risk,
+      independent: this.independentCheck?.id, input_baseline: this.inputBaseline?.id,
+      regressions: [...this.regressionChecks.values()].map(r => r.id), record_sha256 })
+    const delivery = await this.call<Data>('publish', { version })
+    if (delivery.candidate_sha256 !== version.candidate_sha256 ||
+        delivery.published !== join(this.workspace, 'solution.json')) throw new Error('Delivery changed')
+    this.published = string(delivery.published)
+    this.outcome = 'complete'
+  }
+  private async step(action: string) {
+    if (action === 'review') return this.review()
+    if (action !== this.route) throw new Error('Unexpected Controlled route: ' + action)
+    switch (this.route) {
+      case 'init': return this.init()
+      case 'pack': return this.pack()
+      case 'compile': return this.compile()
+      case 'fast': return this.runFast()
+      case 'diagnose': return this.diagnose(false)
+      case 'baseline': return this.diagnose(true)
+      case 'full': return this.full(false)
+      case 'verify': return this.full(true)
+      case 'independent': return this.independent()
+      case 'finish': return this.finish()
+      default: throw new Error('Expected a model phase')
+    }
+  }
+  private output() {
+    return { ...this.state(), reason: this.reason, evidence: this.refs,
+      decisions: join(this.root, 'decisions.jsonl'), counterexamples: [...this.counterexamples],
+      best: this.best, recovery: this.recovery, delivered: this.published,
+      operator_passed: !!this.published && this.outcome === 'complete' }
+  }
+  phaseTimeout = async (execution: Execution, failure: Result): Promise<Result> => {
+    // LLM timeouts flow through controlled_review, including an exhausted
+    // commission. Builtin failures go straight to a terminal in the worker.
+    if (!controlledOperations.has(String(execution.phase.operation))) return failure
+    const before = this.state()
+    this.stop('failed', 'budget_exhausted',
+      'Phase ' + execution.phase.id + ' timed out. Review the frozen snapshot and increase the phase allowance before retrying.')
+    await this.authority()
+    await this.log('phase_timeout', before, { phase: execution.phase.id, recovery: this.recovery, error: failure.output.error })
+    return { status: 'failure', next: 'failed', output: { ...failure.output, ...this.output() } }
+  }
+  builtin: Handler = async execution => {
+    const operation = String(execution.phase.operation)
+    if (!controlledOperations.has(operation)) {
+      if (this.route !== 'init' || !['operator_task_validate', 'operator_runtime_detect', 'operator_runtime_configure'].includes(operation)) {
+        throw new Error('Unexpected operation in Controlled')
+      }
+      return this.bridge.builtin({ ...execution, signal: this.budget.signal(execution.signal) })
+    }
+    const before = this.state()
+    const action = operation.slice('controlled_'.length)
+    const previousProgress = this.report.progress
+    if (action === 'init') await mkdir(join(this.root, 'records'), { recursive: true, mode: 0o700 })
+    try {
+      this.execution = { ...execution, signal: this.budget.signal(execution.signal) }
+      await this.authority()
+      await this.step(action)
+    } catch (error) {
+      execution.signal.throwIfAborted()
+      if (error instanceof Exhausted || this.execution?.signal.aborted) this.stop('failed', 'budget_exhausted', String(error))
+      else this.stop('blocked', 'host_operation_failed', String(error))
+    }
+    await this.authority()
+    const response = action === 'review' ? execution.scope.state.response as Data | undefined : undefined
+    const resume = response?.action === 'resume' ? {
+      candidate_sha256: response.candidate_sha256, evidence_id: response.evidence_id, fix_direction: response.fix_direction,
+      repair: response.repair, regression: response.regression, authorized: this.reason === 'controlled_contrast_authorized',
+    } : undefined
+    await this.log(action, before, { recovery: this.recovery, resume,
+      progress: previousProgress === this.report.progress ? undefined : this.report.progress })
+    const result: Result = { status: 'success', output: this.output() }
+    if (action === 'finish') {
+      result.next = this.outcome
+      if (this.outcome !== 'complete') result.status = 'failure'
+    }
+    return result
+  }
+}

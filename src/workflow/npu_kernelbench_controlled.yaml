@@ -1,0 +1,154 @@
+name: npu_kernelbench_controlled
+version: "1.0"
+description: Evidence-directed Ascend C development with a whole-task budget
+agents:
+  developer: {role: developer, lifecycle: persistent}
+  oracle: {role: oracle, lifecycle: persistent}
+terminals: [complete, blocked, failed]
+
+# The worker dispatches one host-authorized action at a time. No legacy repair loop.
+phases:
+  - id: phase_0_operator_env_detect
+    type: builtin
+    operation: operator_task_validate
+    validator: operator_env_detect
+    transitions: {on_success: phase_1_operator_runtime_detect, on_failure: controlled_init}
+
+  - id: phase_1_operator_runtime_detect
+    type: builtin
+    operation: operator_runtime_detect
+    params: {controlled: true}
+    validator: operator_runtime_detect
+    transitions: {on_success: phase_1_5_operator_runtime_configure, on_failure: phase_1_5_operator_runtime_configure}
+
+  - id: phase_1_5_operator_runtime_configure
+    type: builtin
+    operation: operator_runtime_configure
+    validator: operator_runtime_configure
+    transitions: {on_success: controlled_init, on_failure: controlled_init}
+
+  - id: controlled_init
+    type: builtin
+    operation: controlled_init
+    output_as: controlled
+    transitions: {on_success: controlled_route, on_failure: blocked}
+
+  - id: controlled_route
+    type: dispatch
+    route_field: "${state.controlled.route}"
+    routes:
+      plan: controlled_plan
+      develop: controlled_develop
+      oracle: controlled_oracle
+      pack: controlled_pack
+      compile: controlled_compile
+      fast: controlled_fast
+      diagnose: controlled_diagnose
+      baseline: controlled_baseline
+      full: controlled_full
+      verify: controlled_verify
+      independent: controlled_independent
+      finish: controlled_finish
+    transitions: {on_failure: failed}
+
+  - id: controlled_plan
+    type: llm
+    agent: developer
+    prompt_template: controlled_plan
+    output_as: response
+    output_schema:
+      type: object
+      required: [algorithm, tiling, precision]
+      properties:
+        algorithm: {type: string, minLength: 1}
+        tiling: {type: string, minLength: 1}
+        precision: {type: string, minLength: 1}
+        symbols: {type: array, items: {type: string}}
+    transitions: {on_success: controlled_review, on_failure: controlled_review}
+
+  - id: controlled_develop
+    type: llm
+    agent: developer
+    prompt_template: controlled_develop
+    output_as: response
+    output_schema:
+      type: object
+      required: [action]
+      properties:
+        action: {enum: [submit, consult, resume, replan, rollback, stop]}
+    transitions: {on_success: controlled_review, on_failure: controlled_review}
+
+  - id: controlled_oracle
+    type: llm
+    agent: oracle
+    prompt_template: controlled_oracle
+    output_as: response
+    output_schema:
+      type: object
+      required: [verdict, evidence, scope, next_check]
+      properties:
+        verdict: {enum: [answered, narrowed, unresolved]}
+        evidence: {type: array, items: {type: string}}
+        scope: {type: string}
+        next_check: {type: string}
+    transitions: {on_success: controlled_review, on_failure: controlled_review}
+
+  - id: controlled_review
+    type: builtin
+    operation: controlled_review
+    output_as: controlled
+    transitions: {on_success: controlled_route, on_failure: failed}
+
+  - id: controlled_pack
+    type: builtin
+    operation: controlled_pack
+    output_as: controlled
+    transitions: {on_success: controlled_route, on_failure: failed}
+
+  - id: controlled_compile
+    type: builtin
+    operation: controlled_compile
+    output_as: controlled
+    transitions: {on_success: controlled_route, on_failure: failed}
+
+  - id: controlled_fast
+    type: builtin
+    operation: controlled_fast
+    output_as: controlled
+    transitions: {on_success: controlled_route, on_failure: failed}
+
+  - id: controlled_diagnose
+    type: builtin
+    operation: controlled_diagnose
+    output_as: controlled
+    transitions: {on_success: controlled_route, on_failure: failed}
+
+  - id: controlled_baseline
+    type: builtin
+    operation: controlled_baseline
+    output_as: controlled
+    transitions: {on_success: controlled_route, on_failure: failed}
+
+  - id: controlled_full
+    type: builtin
+    operation: controlled_full
+    output_as: controlled
+    transitions: {on_success: controlled_route, on_failure: failed}
+
+  - id: controlled_verify
+    type: builtin
+    operation: controlled_verify
+    output_as: controlled
+    transitions: {on_success: controlled_route, on_failure: failed}
+
+  - id: controlled_independent
+    type: builtin
+    operation: controlled_independent
+    output_as: controlled
+    transitions: {on_success: controlled_route, on_failure: failed}
+
+  - id: controlled_finish
+    type: builtin
+    operation: controlled_finish
+    output_as: controlled
+    transitions: {on_success: complete, on_failure: failed}

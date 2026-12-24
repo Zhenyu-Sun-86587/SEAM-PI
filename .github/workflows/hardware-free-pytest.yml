@@ -45,12 +45,13 @@ jobs:
         working-directory: src/workflow/pi
         run: |
           npm ci --ignore-scripts
+          npm run typecheck
           npm run audit
-          npm run build
-          SEAM_TEST_PYTHON="$(command -v python)" node --import tsx --test tests/{bridge,engine,expressions,native-workflow,pi.integration,workflow-package}.test.ts
+          SEAM_TEST_PYTHON="$(command -v python)" npm test
       - name: Check autonomous Pi CLI
         if: matrix.python-version == '3.12'
         working-directory: src/autonomous/pi
         run: |
           npm ci --ignore-scripts
+          npm run typecheck
           npm test

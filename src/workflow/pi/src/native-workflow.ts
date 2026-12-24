@@ -5,14 +5,18 @@ import { executePhase } from './phase-executor.js'
 import { executeWorkflowHooks } from './hooks.js'
 import { runWorkflowWorker, type WorkflowCommand } from './workflow-transport.js'
 import type { EngineOptions } from './engine.js'
-import type { Data, RunSnapshot } from './types.js'
+import type { Data, Execution, Result, RunSnapshot } from './types.js'
+
+interface NativeOptions extends EngineOptions {
+  onPhaseTimeout?(execution: Execution, failure: Result): Promise<Result>
+}
 
 export class NativeWorkflow {
   private readonly cancellation = new AbortController()
   private snapshot?: RunSnapshot
   private started = false
   private compiled?: CompiledWorkflow
-  constructor(private readonly options: EngineOptions, private readonly bundle?: CompiledWorkflow & { id?: string }) {}
+  constructor(private readonly options: NativeOptions, private readonly bundle?: CompiledWorkflow & { id?: string }) {}
   status(): RunSnapshot | undefined { return this.snapshot && structuredClone(this.snapshot) }
   cancel(): void { this.cancellation.abort(new Error('Workflow cancelled')) }
   async checkpoint(): Promise<void> {
@@ -59,7 +63,11 @@ export class NativeWorkflow {
     const execution = { runId: snapshot.runId, workspace: snapshot.workspace, phase: structuredClone(phase), input: command.input, scope: structuredClone(command.scope), signal }
     const handler = !phase.type || phase.type === 'llm' ? this.options.runtime.execute.bind(this.options.runtime) : this.options.handlers[phase.type]
     if (!handler) throw new Error(`No leaf handler: ${phase.type}`)
-    return await executePhase(execution, handler, this.options.validate, (name, value) => this.options.store.artifact(name, value), this.options.defaultTimeoutSeconds) as unknown as Data
+    let result = await executePhase(execution, handler, this.options.validate, (name, value) => this.options.store.artifact(name, value), this.options.defaultTimeoutSeconds)
+    if (result.status === 'failure' && result.output.failure_kind === 'phase_timeout' && this.options.onPhaseTimeout) {
+      result = await this.options.onPhaseTimeout(execution, result)
+    }
+    return result as unknown as Data
   }
   async run(): Promise<RunSnapshot> {
     if (this.started) throw new Error('Workflow may only start once')

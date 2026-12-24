@@ -3,6 +3,8 @@ import { mkdir, realpath, rm } from 'node:fs/promises'
 import { join, resolve as absolute } from 'node:path'
 import { DomainBridge } from './bridge.js'
 import { PiRuntime } from './pi-runtime.js'
+import { ControlledTask } from './controlled/task.js'
+import type { Limits } from './controlled/budget.js'
 import type { PiModel } from './pi-agent.js'
 import { NativeWorkflow } from './native-workflow.js'
 import { buildWorkflowPackage, loadWorkflowPackage, verifyPackageBindings, type WorkflowPackage } from './workflow-package.js'
@@ -21,6 +23,7 @@ export interface ControllerConfig {
   roleModels: Record<string, PiModel>
   defaultTimeoutSeconds: number
   maxPromptBytes: number
+  controlledBudget?: Partial<Limits>
 }
 
 interface ActiveRun { engine: NativeWorkflow; done: Promise<RunSnapshot> }
@@ -83,18 +86,26 @@ export class SeamController {
         if (!Object.hasOwn(this.config.roleTools, phase.agent ?? '')) throw new Error(`Explicit tool policy missing: ${phase.agent}`)
         if (!Object.hasOwn(this.config.roleModels, phase.agent ?? '')) throw new Error(`Pi model missing: ${phase.agent}`)
       }
-      const release = await this.lease(workspace)
       let engine: NativeWorkflow | undefined
+      const controlled = workflow.name === 'npu_kernelbench_controlled'
+        ? new ControlledTask(request.runId, workspace, store.directory, bridge, this.config.controlledBudget) : undefined
+      const release = await this.lease(workspace)
       const runtime = new PiRuntime({
-        workspace, sessionDir: join(store.directory, 'sessions'), containerBackend,
+        workspace, sessionDir: join(store.directory, 'sessions'), containerBackend, controlled,
         roleTools: this.config.roleTools, roleModels: this.config.roleModels,
         lifecycle: Object.fromEntries(Object.entries(workflow.agents ?? {}).map(([role, agent]) => [role, agent.lifecycle ?? 'persistent'])),
-        render: execution => bridge.render(execution), onSessions: async () => { await engine?.checkpoint() },
+        render: execution => controlled ? controlled.render(execution) : bridge.render(execution), onSessions: async () => { await engine?.checkpoint() },
         onEvents: (phase, events) => store.artifact(`${phase}-events`, events),
       })
       try {
         this.lifecycle.signal.throwIfAborted()
-        engine = new NativeWorkflow({ workflow, runtime, handlers: { builtin: bridge.builtin, shell: createShellPhase(containerBackend ?? new LocalExecutionBackend()) }, store, workspace, context: request.context, validate: (execution, result) => bridge.validate(execution, result), defaultTimeoutSeconds: this.config.defaultTimeoutSeconds, signal: this.lifecycle.signal, containerBackend: Boolean(containerBackend) }, bundle)
+        engine = new NativeWorkflow({
+          workflow, runtime, store, workspace, context: request.context,
+          handlers: { builtin: controlled?.builtin ?? bridge.builtin, shell: createShellPhase(containerBackend ?? new LocalExecutionBackend()) },
+          validate: (execution, result) => bridge.validate(execution, result),
+          defaultTimeoutSeconds: this.config.defaultTimeoutSeconds, onPhaseTimeout: controlled?.phaseTimeout,
+          signal: this.lifecycle.signal, containerBackend: Boolean(containerBackend),
+        }, bundle)
         const done = engine.run().finally(async () => {
           try { await containerBackend?.close(new AbortController().signal) }
           finally { try { await release() } finally { this.active.delete(request.runId) } }
@@ -143,9 +154,11 @@ export class SeamController {
       if (snapshot.executionEngine !== 'seam-pi') throw new Error('Chat restoration requires a Pi run')
       if (snapshot.status === 'running') throw new Error('Run was not cleanly stopped; inspect locks and active processes before restoring chat')
       const release = await this.lease(await realpath(snapshot.workspace))
+      const readOnly = snapshot.workflow === 'npu_kernelbench_controlled'
       const runtime = new PiRuntime({
         workspace: snapshot.workspace, sessionDir: join(store.directory, 'sessions'),
-        roleTools: this.config.roleTools, roleModels: this.config.roleModels, resumeSessions: snapshot.sessions,
+        roleTools: readOnly ? { developer: [], oracle: [] } : this.config.roleTools,
+        roleModels: this.config.roleModels, resumeSessions: snapshot.sessions,
         render: async () => { throw new Error('Chat restoration cannot execute workflow phases') },
       })
       try {

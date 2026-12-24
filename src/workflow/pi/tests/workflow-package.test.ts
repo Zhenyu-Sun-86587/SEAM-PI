@@ -1,15 +1,33 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { stringify } from 'yaml'
+import { parse, stringify } from 'yaml'
 import { buildWorkflowPackage, loadWorkflowPackage, verifyPackageBindings } from '../src/workflow-package.js'
 import { generateWorkflow } from '../src/workflow-compiler.js'
 import { executePhase } from '../src/phase-executor.js'
 import type { Data, Execution, Workflow } from '../src/types.js'
 
 const workflow: Workflow = { name: 'compiled', version: 1, phases: [{ id: 'validate', type: 'builtin', operation: 'operator_task_validate', input_mapping: { task: '${context.task}' } }] }
+
+test('Controlled cannot bypass host publication through dispatch, role changes or skipped stages', async () => {
+  const definition = parse(await readFile(new URL('../../npu_kernelbench_controlled.yaml', import.meta.url), 'utf8')) as Workflow
+  for (const [id, fields] of [
+    ['controlled_route', { routes: { finish: 'controlled_review' } }],
+    ['controlled_route', { route_field: '${state.response.action}' }],
+    ['controlled_finish', { transitions: { on_success: 'complete', on_failure: 'complete' } }],
+    ['controlled_oracle', { agent: 'developer' }],
+    ['controlled_develop', { prompt_template: 'controlled_oracle' }],
+    ['controlled_verify', { condition: 'false' }],
+    ['phase_1_operator_runtime_detect', { params: {} }],
+  ] as const) {
+    const invalid = structuredClone(definition)
+    Object.assign(invalid.phases.find(phase => phase.id === id)!, fields)
+    await assert.rejects(generateWorkflow(invalid), /Controlled|route|transition/, id)
+  }
+  await assert.rejects(generateWorkflow({ ...definition, name: 'other' }), /outside its host/)
+})
 
 test('packages are deterministic, independent of YAML at runtime, and detect corruption', async context => {
   const root = await mkdtemp(join(tmpdir(), 'seam-package-'))
@@ -38,6 +56,8 @@ test('workflow packages track their own Pi loop and lockfile, independent of the
   const dependencies = [
     'src/workflow/bridge.py', 'src/workflow/prompts/analyze.md', 'src/workflow/validators/check.py',
     'src/eval/kernel_eval.py', 'src/core/operator_solution.py', '.skills/local/SKILL.md', '.memory/skills/promoted/SKILL.md',
+    'src/scripts/query_kb.py', 'knowledge/ascendc_8.3rc1/index/manifest.json', 'knowledge/ascendc_8.3rc1/cards/fallback.md',
+    'src/workflow/controlled/device.py', 'src/workflow/pi/src/controlled/task.ts',
     'src/workflow/pi/src/pi-agent.ts', 'src/workflow/pi/src/pi-runtime.ts', 'src/workflow/pi/dist/workflow-worker.js',
     'src/workflow/pi/agent-core/src/agent-loop.ts', 'src/workflow/pi/agent-core/dist/agent-loop.js',
     'src/workflow/pi/package.json', 'src/workflow/pi/package-lock.json', 'src/workflow/pi/agent-core/package.json',

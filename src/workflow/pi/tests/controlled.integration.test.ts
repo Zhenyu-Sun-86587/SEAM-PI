@@ -1,0 +1,1120 @@
+import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { createServer } from 'node:http'
+import { promisify } from 'node:util'
+import { createHash } from 'node:crypto'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { test, type TestContext } from 'node:test'
+import { createFauxCore, fauxAssistantMessage, fauxToolCall, getCurrentTools, type TranscriptContext } from '@earendil-works/pi-ai'
+import { SeamController } from '../src/controller.js'
+import { roleTools } from '../src/controlled/tools.js'
+import type { Limits } from '../src/controlled/budget.js'
+
+const repository = fileURLToPath(new URL('../../../../', import.meta.url))
+const python = process.env.SEAM_TEST_PYTHON || 'python3'
+const json = (value: unknown) => fauxAssistantMessage(JSON.stringify(value))
+const tool = (name: string, args: Record<string, string | number>) => fauxAssistantMessage(fauxToolCall(name, args), { stopReason: 'toolUse' })
+const edit = (oldText: string, newText: string) => tool('edit', { path: 'sources/main.py', oldText, newText })
+const plan = json({ algorithm: 'vector', tiling: 'shared contract', precision: 'float32', symbols: ['SetHF32'] })
+const submit = json({ action: 'submit' })
+const stop = json({ action: 'stop', reason: 'no alternative' })
+const spec = { name: 'test', definition: 'Toy', entry_point: 'sources/main.py::run', sources: [{ path: 'sources/main.py' }] }
+const source = (marker: string) => 'def run(x):\n    return x + 1\nvariant = ' + JSON.stringify(marker) + '\n'
+const initial = (marker: string) => [
+  plan, tool('write', { path: 'solution_spec.json', content: JSON.stringify(spec) }),
+  tool('write', { path: 'sources/main.py', content: source(marker) }), submit,
+]
+const latest = ({ messages }: TranscriptContext) => JSON.stringify(messages.at(-1))
+const parse = async (path: string) => JSON.parse(await readFile(path, 'utf8'))
+const lines = async (path: string) => (await readFile(path, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+const hash = async (path: string) => createHash('sha256').update(await readFile(path)).digest('hex')
+
+async function fixture(t: TestContext, scenario = 'repair', controlledBudget: Partial<Limits> = {}, defaultTimeoutSeconds = 45) {
+  const root = await mkdtemp(join(tmpdir(), 'seam-test-controlled-'))
+  const workspace = join(root, 'workspace')
+  const kb = join(root, 'kb')
+  await mkdir(workspace)
+  await mkdir(join(kb, '.venv/bin'), { recursive: true })
+  await writeFile(join(kb, 'scenario'), scenario)
+  await writeFile(join(kb, 'pyproject.toml'), '[project]\n')
+  const runtime = join(kb, '.venv/bin/python')
+  await writeFile(runtime, `#!/bin/sh
+case "$*" in
+  *--version*) echo 'Python 3.12' ;;
+  *is_available*) printf '2.6\\nTrue\\n' ;;
+  *device_count*) printf '1\\nAscend910B\\n' ;;
+  *) echo 'True' ;;
+esac
+`, { mode: 0o755 })
+  const script = await readFile(new URL('./fixtures/controlled_uv.py', import.meta.url), 'utf8')
+  await writeFile(join(kb, 'uv'), '#!/usr/bin/env python3\n' + script, { mode: 0o755 })
+  const variables = { PATH: kb + ':' + process.env.PATH, PYTHON: runtime,
+    SEAM_ASCEND_DEVICE: scenario === 'auto' ? 'auto' : '0', SEAM_NPU_POOL: scenario === 'auto' ? '3' : '0',
+    SEAM_NPU_POOL_DIR: join(root, 'pool'),
+    SEAM_CONTROLLED_KB: join(root, 'missing.sqlite'), SEAM_OPERATOR_SHORT_TMP_ROOT: join(root, 'tmp') }
+  const saved = Object.fromEntries(Object.keys(variables).map(name => [name, process.env[name]]))
+  Object.assign(process.env, variables)
+  await writeFile(join(workspace, 'definition.json'), JSON.stringify({ name: 'Toy', reference: 'def run(x): return x + 1' }))
+  const workloads = Array.from({ length: 10 }, (_, i) => ({ uuid: 'case-0' + (30 + i), axes: { K: 30 + i } }))
+  await writeFile(join(workspace, 'workload.jsonl'), workloads.map(w => JSON.stringify(w)).join('\n') + '\n')
+  const faux = createFauxCore({ models: [{ id: 'qwen-fixture', contextWindow: 262144, reasoning: true }] })
+  const model = { model: faux.getModel(), streamFn: faux.streamSimple }
+  const runRoot = join(root, 'runs')
+  const controller = new SeamController({ repository, python, runRoot, workflows: { controlled: 'src/workflow/npu_kernelbench_controlled.yaml' },
+    roleTools, roleModels: { developer: model, oracle: model }, defaultTimeoutSeconds, maxPromptBytes: 1, controlledBudget })
+  t.after(async () => {
+    await controller.dispose()
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+    if (!process.env.SEAM_KEEP_CONTROLLED_TESTS) await rm(root, { recursive: true, force: true })
+    else console.log('Test-only artifacts', root)
+  })
+  async function run() {
+    await controller.run({ runId: 'fixture', workspace, workflow: 'controlled', context: {
+      OPERATOR_TASK_DIR: workspace, OPERATOR_OUTPUT_DIR: root, OPERATOR_SOLUTION_PATH: join(workspace, 'solution.json'),
+      OPERATOR_CONSTRAINTS: join(repository, 'docs/operator_constraints.example.json'), TARGET_SOC: 'Ascend910B3',
+      KERNELBENCH_ROOT: kb, SOLUTION_TYPE: 'ascendc',
+    } })
+    const result = await controller.wait('fixture', 60000)
+    assert.ok(result.status !== 'starting' && result.status !== 'running', 'Run did not terminate')
+    const directory = join(runRoot, 'fixture', 'controlled')
+    const decisions = await lines(join(directory, 'decisions.jsonl'))
+    const state = result.state.controlled as any
+    return { ...result, state, decisions, directory, details: JSON.stringify({ error: result.error, state, root }) }
+  }
+  return { root, workspace, kb, run, faux, controller }
+}
+
+test('compiled worker repairs first error in the same session and publishes only after clean full verification', async t => {
+  const { faux, run, workspace, kb } = await fixture(t)
+  let sawError = false
+  faux.setResponses([...initial('BAD_CALL'), context => {
+    sawError = /no matching function/.test(latest(context)) && /SetHF32/.test(latest(context))
+      && /requires bool argument/.test(latest(context)) && /bisheng/.test(latest(context))
+    return edit('BAD_CALL', 'FIXED')
+  }, submit])
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  assert.ok(sawError)
+  assert.equal(result.decisions.filter(d => d.event === 'session').length, 1)
+  assert.deepEqual(result.decisions.filter(d => d.event === 'compile').map(d => d.after.route), ['develop', 'fast'])
+  const evaluations = (await lines(join(kb, 'executions.jsonl'))).filter(e => e.operation === 'full')
+  assert.equal(evaluations.length, 2)
+  assert.notEqual(evaluations[0].task, evaluations[1].task)
+  assert.notEqual(evaluations[0].traces, evaluations[1].traces)
+  assert.ok(evaluations[1].verify)
+  for (const evaluation of evaluations) {
+    const feedback = await parse(join(evaluation.traces, '../feedback.json'))
+    assert.equal(feedback.schema, 'kernelbench.feedback.v1')
+    assert.equal(feedback.metrics.operator_passed, true)
+    assert.equal(await hash(feedback.artifacts.solution), result.state.candidate_sha256)
+  }
+  assert.equal(await hash(join(workspace, 'solution.json')), result.state.candidate_sha256)
+  assert.equal((await parse(join(workspace, 'solution.json'))).sources[0].content, source('FIXED'))
+  assert.equal(result.executionEngine, 'seam-pi')
+  assert.equal(result.state.operator_passed, true)
+  assert.equal(result.state.evidence.length, 2)
+})
+
+for (const [scenario, status, reason] of [
+  ['partial', 'failed', 'invalid_evaluation'], ['duplicate', 'failed', 'invalid_evaluation'],
+  ['nonzero', 'failed', 'invalid_evaluation'], ['verification', 'failed', 'verification_failed'],
+  ['shared', 'failed', 'shared_input_false_pass'], ['unsupported', 'complete', 'verified_twice'],
+  ['unsupported_build', 'complete', 'verified_twice'],
+  ['independent_ok', 'complete', 'verified_with_independent_inputs'],
+  ['independent_missing', 'blocked', 'independent_check_unavailable'],
+  ['independent_seed', 'blocked', 'independent_input_mismatch'],
+  ['independent_bytes', 'blocked', 'independent_input_mismatch'],
+  ['independent_config', 'blocked', 'independent_input_mismatch'],
+  ['independent_verify', 'blocked', 'independent_input_mismatch'],
+  ['independent_no_full_metadata', 'complete', 'verified_with_independent_inputs'],
+  ['independent_baseline_drift', 'blocked', 'independent_input_mismatch'],
+  ['no_metadata', 'complete', 'verified_twice'],
+  ['tamper', 'blocked', 'host_operation_failed'], ['changed_source', 'blocked', 'host_operation_failed'],
+  ['changed_record', 'blocked', 'host_operation_failed'],
+] as const) {
+  test('Controller independently checks full evidence: ' + scenario, async t => {
+    const { run, faux, workspace, kb, root } = await fixture(t, scenario)
+    faux.setResponses(initial('OK'))
+    const result = await run()
+    assert.equal(result.status, status, result.details)
+    assert.equal(result.state.reason, reason, result.details)
+    assert.deepEqual(result.decisions.filter(d => d.after.outcome === 'complete').map(d => d.event),
+      status === 'complete' ? ['finish'] : [])
+    const events = await lines(join(kb, 'executions.jsonl'))
+    const full = events.filter(e => e.operation === 'full')
+    if (status !== 'complete') await assert.rejects(stat(join(workspace, 'solution.json')), /ENOENT/)
+    if (['duplicate', 'nonzero', 'shared'].includes(scenario)) {
+      const raw = await parse(join(full[0].traces, '../feedback.json'))
+      assert.equal(raw.metrics.operator_passed, true)
+    }
+    if (scenario === 'partial') assert.equal((await lines(full[0].traces)).length, 4)
+    if (scenario === 'tamper') assert.match(result.state.recovery, /evaluation artifact changed/)
+    if (scenario === 'changed_record') assert.match(result.state.recovery, /evaluation record changed/)
+    if (scenario === 'changed_source') assert.match(result.state.recovery, /working tree changed/)
+    if (scenario === 'shared') {
+      assert.equal(events.at(-1).operation, 'independent')
+      assert.equal(result.state.counterexamples[0], 'case-038')
+      assert.ok(result.state.best.version.snapshot.startsWith(root))
+    }
+    if (scenario.startsWith('independent_')) {
+      const trial = events.at(-1)
+      assert.equal(trial.operation, 'independent')
+      assert.equal(trial.uuids.length, 10)
+      assert.equal(full.length, 2)
+      const needsBaseline = ['independent_no_full_metadata', 'independent_baseline_drift'].includes(scenario)
+      assert.equal(result.state.evidence.length, needsBaseline ? 4 : 3)
+      if (needsBaseline) {
+        const baseline = events.at(-2)
+        assert.match(baseline.traces, /input_baseline-/)
+        assert.deepEqual(baseline.uuids, trial.uuids)
+        assert.equal((await lines(baseline.traces))[0].provenance.device, (await lines(trial.traces))[0].provenance.device)
+      }
+      if (status === 'complete') assert.equal(await hash(join(workspace, 'solution.json')), result.state.candidate_sha256)
+    }
+    if (scenario === 'no_metadata') {
+      const obs = await parse(join(full[0].traces, '../observation.json'))
+      assert.ok(obs.rows[0].missing.includes('input_sha256'))
+      assert.ok(obs.rows[0].missing.includes('library_sha256'))
+    }
+  })
+}
+
+test('auto leases select the same available device for diagnostics and each official process', async t => {
+  const { run, faux, kb } = await fixture(t, 'auto')
+  faux.setResponses(initial('OK'))
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  const events = await lines(join(kb, 'executions.jsonl'))
+  assert.deepEqual(events.map(e => e.operation), ['probe', 'full', 'full'])
+  for (const event of events) {
+    const rows = await lines(event.traces)
+    assert.ok(rows.length && rows.every(row => row.provenance.device === 3))
+  }
+})
+
+test('a new full-only counterexample reaches the developer as original evidence and becomes a fast regression', async t => {
+  const { run, faux, kb } = await fixture(t)
+  let received = ''
+  faux.setResponses([...initial('NEW_BAD'), context => {
+    received = latest(context)
+    return edit('NEW_BAD', 'FIXED')
+  }, submit])
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  assert.match(received, /Trace original: mismatch at K=38/)
+  assert.match(received, /case-038/)
+  assert.ok(!result.sessions.oracle)
+  const trials = (await lines(join(kb, 'executions.jsonl'))).filter(e => e.operation === 'probe')
+  assert.ok(!trials[0].uuids.includes('case-038'))
+  assert.ok(trials[1].uuids.includes('case-038') && trials[1].uuids.includes('case-037'))
+  assert.ok(result.decisions.every(d => !d.after.paused))
+})
+test('numeric mismatch with an empty log requests coordinate and both values via a diagnostic copy', async t => {
+  const { run, faux } = await fixture(t)
+  let report = ''
+  faux.setResponses([...initial('MISSING_DETAIL'), context => { report = latest(context); return stop }])
+  const result = await run()
+  assert.equal(result.state.reason, 'no_verifiable_solution', result.details)
+  assert.match(report, /coordinate.*actual.*reference/)
+  assert.ok(result.decisions.some(d => d.reason === 'request_coordinate_and_both_values'))
+})
+
+const branch = { axis: 'K', op: '>=', value: 38 }
+const scoped = (marker: string) => [...initial(marker).slice(0, -1), json({ action: 'submit', branches: [branch] })]
+const comparison = (repeats = 2, uuid = 'case-038') => tool('compare_runs', {
+  factor: 'blocking', uuid, prediction: 'only asynchronous execution fails',
+  falsifier: 'a blocking failure refutes the prediction', repeats,
+})
+const consult = json({ action: 'consult', question: 'Does 038 require a predecessor?', criterion: 'Hold inputs and library constant' })
+const resume = (sha: string, id: string, uuid = 'case-038') => json({ action: 'resume', candidate_sha256: sha, evidence_id: id,
+  fix_direction: 'synchronization', repair: 'order the host submission on the current stream',
+  regression: { uuid, sync: 'async' } })
+function lastBody(ctx: TranscriptContext) {
+  const message = ctx.messages.at(-1)!
+  if (message.role === 'system') throw new Error('expected a prompt or a tool result')
+  return typeof message.content === 'string' ? message.content : message.content.map(b => b.type === 'text' ? b.text : '').join('')
+}
+
+test('an incomparable library or input is released only with a valid new baseline', async t => {
+  const { run, faux, kb } = await fixture(t)
+  faux.setResponses([...scoped('INCOMPARABLE'), edit('INCOMPARABLE', 'FIXED'), submit])
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  const baseline = result.decisions.find(d => d.event === 'baseline')
+  assert.equal(baseline.reason, 'incomparable_original_replaced_by_valid_baseline')
+  assert.equal(baseline.evidence.length, 4)
+  const trials = (await lines(join(kb, 'executions.jsonl'))).filter(e => e.traces.includes('/baseline-'))
+  assert.equal(trials.length, 2)
+  assert.ok(baseline.before.paused && !baseline.after.paused)
+  assert.ok(!result.decisions.some(d => d.after.route === 'develop' && d.after.paused))
+})
+
+test('BatchMatmul-038: real tools cannot edit or replace while paused; a stable single-factor contrast enables review', async t => {
+  const { run, faux, workspace, kb } = await fixture(t)
+  // Ten public shape/dtype tuples only. No dataset, saved solution or score is needed.
+  const cases = [
+    [64, 528, 1056, 'bfloat16'], [60, 482, 963, 'float32'], [49, 785, 1571, 'float16'],
+    [205, 411, 822, 'float16'], [84, 668, 1337, 'float16'], [215, 429, 858, 'bfloat16'],
+    [244, 488, 976, 'float32'], [250, 500, 1000, 'float32'], [16, 1999, 3999, 'float32'],
+    [44, 1424, 2848, 'float32'],
+  ] as const
+  const workloads = cases.map(([b, m, k, dtype], i) => ({ uuid: 'BatchMatmul-0' + (30 + i), axes: null,
+    inputs: { A: { type: 'random', shape: [b, m, k], dtype }, B: { type: 'random', shape: [b, k, m], dtype } } }))
+  await writeFile(join(workspace, 'definition.json'), JSON.stringify({ name: 'BatchMatmul', inputs: { A: {}, B: {} },
+    reference: 'import torch\ndef run(A, B): return torch.bmm(A, B)' }))
+  await writeFile(join(workspace, 'workload.jsonl'), workloads.map(w => JSON.stringify(w)).join('\n') + '\n')
+  const uuid = 'BatchMatmul-038'
+  const candidate = 'import torch\ndef run(A, B):\n    return torch.ops.cpp_extension_acs.ASYNC_BAD(A, B)\n'
+  let evidence = ''
+  let sha = ''
+  const checks: string[] = []
+  const denied = (context: TranscriptContext) => { checks.push(latest(context)); return tool('write', { path: 'solution.json', content: 'BAD' }) }
+  faux.setResponses([
+    json({ algorithm: 'batched matrix multiplication', tiling: 'batch, M, K, N', precision: 'input dtype', symbols: ['SetHF32'] }),
+    tool('write', { path: 'solution_spec.json', content: JSON.stringify({ ...spec, definition: 'BatchMatmul' }) }),
+    tool('write', { path: 'sources/main.py', content: candidate }), submit,
+    ctx => {
+      checks.push(latest(ctx))
+      return tool('read', { path: '../kb/scenario' })
+    },
+    ctx => { checks.push(latest(ctx)); return edit('ASYNC_BAD', 'UNAUTHORIZED') }, denied,
+    ctx => { checks.push(latest(ctx)); return tool('replay', { uuid, sync: 'blocking' }) },
+    ctx => { checks.push(latest(ctx)); return submit },
+    ctx => { checks.push(latest(ctx)); return resume('not-current', 'guess', uuid) },
+    consult,
+    ctx => {
+      checks.push(getCurrentTools(ctx.messages).map(t => t.name).join(','))
+      return comparison(2, uuid)
+    },
+    ctx => {
+      const result = JSON.parse(lastBody(ctx))
+      evidence = result.id
+      sha = result.candidate_sha256
+      checks.push(String(result.stable && result.comparable && result.fix_direction))
+      return json({ verdict: 'narrowed', evidence: [evidence], scope: '038 singleton', next_check: 'async regression' })
+    },
+    ctx => { checks.push(latest(ctx)); return resume(sha, evidence, uuid) },
+    edit('ASYNC_BAD', 'FIXED'), submit,
+  ])
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details + JSON.stringify(checks).slice(-1000))
+  assert.match(checks[0]!, /conflicting_observations/)
+  assert.match(checks[1]!, /outside authorized scope/)
+  assert.match(checks[2]!, /paused/)
+  assert.match(checks[3]!, /paused/)
+  assert.match(checks[4]!, /PASSED|failures/)
+  assert.match(checks[5]!, /paused_submission_rejected/)
+  assert.equal(checks[6], 'evidence,compare_runs')
+  assert.equal(checks[7], 'synchronization')
+  assert.match(checks[8]!, /investigation_returned/)
+  assert.ok(result.decisions.find(d => d.reason === 'resume_evidence_insufficient').after.paused)
+  const unlocked = result.decisions.find(d => d.reason === 'controlled_contrast_authorized')
+  assert.ok(unlocked.before.paused && !unlocked.after.paused)
+  assert.ok(unlocked.evidence.includes(evidence))
+  assert.equal(unlocked.resume.authorized, true)
+  assert.deepEqual(unlocked.resume.regression, { uuid, sync: 'async' })
+  assert.equal(result.decisions.filter(d => d.event === 'pack').length, 2)
+  const contrast = await parse(join(result.directory, 'records', evidence + '.json'))
+  assert.equal(contrast.measured.length, 4)
+  assert.equal(contrast.applies_to_pause, true)
+  assert.deepEqual(contrast.measured.map((r: any) => r.sync), ['async', 'blocking', 'async', 'blocking'])
+  assert.equal(new Set(contrast.measured.map((r: any) => r.input_sha256)).size, 1)
+  assert.equal(new Set(contrast.measured.map((r: any) => r.library_sha256)).size, 1)
+  const trials = await lines(join(kb, 'executions.jsonl'))
+  assert.ok(trials.some(e => e.traces.includes('/fast-') && e.uuids.includes(uuid) && e.sync === 'async'))
+  const card = await parse(join(result.directory, 'card.json'))
+  assert.deepEqual(card.cases[uuid].derived_axes, { M: 1999, K: 3999, N: 1999, B: 16 })
+  assert.equal(await readFile(join(workspace, 'sources/main.py'), 'utf8'), candidate.replace('ASYNC_BAD', 'FIXED'))
+  assert.notEqual(result.sessions.oracle, result.sessions.developer)
+})
+
+test('progress is not cut off by the old stagnation threshold; the first repeated error commissions one investigation', async t => {
+  const { faux, run } = await fixture(t)
+  let tools: string[] = []
+  faux.setResponses([
+    ...initial('BAD_CALL'), edit('BAD_CALL', 'BAD_CALL v2'), submit,
+    context => {
+      tools = getCurrentTools(context.messages).map(t => t.name)
+      return json({ verdict: 'unresolved', evidence: [], scope: 'compile', next_check: 'check host declaration' })
+    },
+    edit('v2', 'revision_3'), submit, edit('revision_3', 'revision_4'), submit, edit('revision_4', 'revision_5'), submit,
+    edit('BAD_CALL revision_5', 'FIXED'), submit,
+  ])
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  assert.deepEqual(tools, ['evidence', 'compare_runs'])
+  assert.equal(result.decisions.filter(d => d.event === 'session' && d.role === 'oracle').length, 1)
+  assert.equal(result.decisions.filter(d => d.event === 'compile').length, 6)
+  assert.equal(result.decisions.filter(d => d.event === 'session' && d.role === 'developer').length, 1)
+  assert.ok(result.decisions.every(d => !d.after.paused))
+})
+
+test('new coordinates from a comparable supplemental replay postpone a repeated-failure investigation', async t => {
+  const { run, faux } = await fixture(t)
+  faux.setResponses([...initial('LATE_DETAIL V1'), edit('V1', 'V2'), submit, edit('LATE_DETAIL V2', 'FIXED'), submit])
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  const supplemental = result.decisions.filter(d => d.event === 'diagnose')
+  assert.equal(supplemental.length, 2)
+  assert.equal(supplemental[1].progress.repeated, true)
+  assert.equal(supplemental[1].progress.newDetails, true)
+  assert.equal(result.sessions.oracle, undefined)
+})
+
+test('line and comment edits require a new freeze without counting as substantive changes', async t => {
+  const { run, faux } = await fixture(t)
+  faux.setResponses([...initial('BAD_CALL'), edit('variant =', '\n# retry\nvariant ='), submit,
+    edit('BAD_CALL', 'FIXED'), submit])
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  const builds = result.decisions.filter(d => d.event === 'compile')
+  assert.equal(builds.length, 3)
+  assert.notEqual(builds[0].after.source_sha256, builds[1].after.source_sha256)
+  assert.equal(builds[1].progress.changed, false)
+  assert.equal(builds[1].progress.repeated, true)
+  assert.equal(result.sessions.oracle, undefined)
+})
+
+test('different consultation tickets are isolated; unreferenced conclusions never authorize a pass', async t => {
+  const { faux, run } = await fixture(t)
+  const seen: string[] = []
+  let firstTicket = ''
+  let firstRead = ''
+  faux.setResponses([
+    ...initial('NEW_BAD'), consult,
+    ctx => {
+      firstTicket = JSON.parse(lastBody(ctx).split('\n').at(-2)!).id
+      return json({ verdict: 'unresolved', evidence: [], scope: 'private-first-answer', next_check: 'consider the host queue' })
+    },
+    json({ action: 'consult', question: 'Does the precision branch apply?', criterion: 'Match the failed dtype' }),
+    ctx => {
+      seen.push(JSON.stringify(ctx.messages))
+      return tool('evidence', { id: firstTicket })
+    },
+    ctx => {
+      firstRead = lastBody(ctx)
+      return json({ verdict: 'answered', evidence: ['stale-run-id'], scope: 'trust-me', next_check: 'deliver' })
+    },
+    ctx => { seen.push(latest(ctx)); return stop },
+  ])
+  const result = await run()
+  assert.equal(result.status, 'failed', result.details)
+  assert.doesNotMatch(seen[0]!, /private-first-answer|Does 038 require a predecessor/)
+  assert.match(firstTicket, /^commission-/)
+  assert.ok(!seen[0]!.includes(firstTicket))
+  assert.match(firstRead, /not in this commission/)
+  assert.doesNotMatch(firstRead, /private-first-answer/)
+  assert.doesNotMatch(seen[1]!, /trust-me/)
+  assert.match(seen[1]!, /rejected_advice/)
+  assert.equal(result.decisions.filter(d => d.event === 'session' && d.role === 'oracle').length, 2)
+  assert.equal(result.decisions.filter(d => d.event === 'prediction').length, 0)
+})
+
+test('a filled window rebuilds developer context without restoring write access or spending the verification reserve', async t => {
+  const { faux, run, kb, workspace } = await fixture(t, 'window', { window: 19000, generation: 1024, oracleExperiments: 2 })
+  await writeFile(join(workspace, 'definition.json'), JSON.stringify({ name: 'Toy', reference: 'def run(x): return x + 1' }) + ' '.repeat(70000))
+  const log: string[] = []
+  faux.setResponses([
+    ...initial('ASYNC_BAD'), tool('read', { path: 'definition.json', limit: 65536 }),
+    tool('read', { path: 'definition.json', limit: 65536 }),
+    ctx => { log.push(latest(ctx)); return edit('ASYNC_BAD', 'SHOULD_FAIL') },
+    ctx => { log.push(latest(ctx)); return consult },
+    comparison(8),
+    ctx => {
+      log.push(latest(ctx))
+      return json({ verdict: 'unresolved', evidence: [], scope: 'pending', next_check: 'perform contrast' })
+    },
+    edit('ASYNC_BAD', 'STILL_LOCKED'), stop,
+  ])
+  const result = await run()
+  const resets = result.decisions.filter(d => d.event === 'session' && d.role === 'developer')
+  assert.equal(resets.length, 3, result.details)
+  for (const i of [1, 2]) {
+    assert.equal(resets[i].reason, 'window')
+    assert.equal(resets[i].after.paused, true)
+    assert.ok(resets[i].budget.tokens < resets[i - 1].budget.tokens)
+  }
+  assert.match(log[0]!, /counterexamples.*case-038/)
+  assert.match(log[0]!, /ASYNC_BAD/)
+  assert.match(log[1]!, /paused/)
+  assert.match(log[2]!, /commission experiment limit/)
+  assert.equal(result.state.paused, true)
+  assert.equal(result.decisions.filter(d => d.event === 'denied' && d.name === 'edit').length, 2)
+  const refused = result.decisions.find(d => d.event === 'denied' && d.name === 'compare_runs')
+  assert.equal(refused.before.budget.deviceSeconds, refused.after.budget.deviceSeconds)
+  assert.equal(refused.before.budget.builds, refused.after.budget.builds)
+  assert.ok(!(await lines(join(kb, 'executions.jsonl'))).some(e => e.traces.includes('/compare-')))
+  assert.equal(await readFile(join(workspace, 'sources/main.py'), 'utf8'), source('ASYNC_BAD'))
+})
+
+test('an oversized specification is paged on window rebuild and remains available as a role-scoped original', async t => {
+  const { faux, run, workspace } = await fixture(t, 'window', { window: 12000, generation: 1024 })
+  await writeFile(join(workspace, 'definition.json'), JSON.stringify({
+    name: 'Toy', reference: 'def run(x): return x + 1\n# ' + 'x'.repeat(65000) + 'ORIGINAL_END',
+  }))
+  let original = ''
+  let prompt = ''
+  let page = ''
+  faux.setResponses([
+    ctx => {
+      prompt = lastBody(ctx)
+      original = JSON.parse(prompt.split('\n').at(-2)!).original_brief
+      return tool('evidence', { id: original, offset: 63000, limit: 10000 })
+    },
+    ctx => { page = lastBody(ctx); return plan },
+    stop,
+  ])
+  const result = await run()
+  assert.equal(result.state.reason, 'no_verifiable_solution', result.details)
+  assert.match(original, /^brief-/)
+  assert.doesNotMatch(prompt, /ORIGINAL_END/)
+  assert.match(page, /ORIGINAL_END/)
+  assert.ok(result.decisions.some(d => d.event === 'session' && d.reason === 'window'))
+  assert.equal(result.decisions.filter(d => d.event === 'tool' && d.name === 'evidence').length, 1)
+})
+
+test('budget runs out before a new build can consume the final verification reserve', async t => {
+  const { faux, run, workspace } = await fixture(t, 'budget', { builds: 2 })
+  faux.setResponses(initial('OK'))
+  const result = await run()
+  assert.equal(result.status, 'failed', result.details)
+  assert.equal(result.state.reason, 'budget_exhausted', result.details)
+  assert.equal(result.state.budget.builds, 1)
+  assert.match(result.state.recovery, /verification reserve/)
+  await assert.rejects(stat(join(workspace, 'solution.json')), /ENOENT/)
+})
+
+test('exhausted wall time stops before a model or evaluator can run', async t => {
+  const { run, kb, workspace } = await fixture(t, 'budget', { wallSeconds: 0 })
+  const result = await run()
+  assert.equal(result.status, 'failed', result.details)
+  assert.equal(result.state.reason, 'budget_exhausted')
+  assert.deepEqual(result.sessions, {})
+  await assert.rejects(stat(join(kb, 'executions.jsonl')), /ENOENT/)
+  await assert.rejects(stat(join(workspace, 'solution.json')), /ENOENT/)
+})
+
+test('an oracle cannot spend the repair allowance, and the same developer can finish with the reserved tokens', async t => {
+  const { faux, run } = await fixture(t, 'repair', { tokens: 100000, repairTokens: 99000 })
+  faux.setResponses([...initial('NEW_BAD'), consult, edit('NEW_BAD', 'FIXED'), submit])
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  const denied = result.decisions.find(d => d.event === 'model_request' && d.role === 'oracle')
+  assert.match(denied.error, /token_budget_exhausted/)
+  assert.equal(denied.before.budget.tokens, denied.after.budget.tokens)
+  assert.ok(result.decisions.some(d => d.reason === 'commission_budget_exhausted'))
+  assert.equal(result.decisions.filter(d => d.event === 'session' && d.role === 'developer').length, 1)
+})
+
+for (const deviceSeconds of [116, 136]) {
+  test('a known input risk reserves the independent check and a missing baseline before full: ' + deviceSeconds, async t => {
+    const { faux, run, kb } = await fixture(t, 'repair', { deviceSeconds, fullSeconds: 50, probeSeconds: 25 })
+    faux.setResponses([...initial('OK').slice(0, -1), json({ action: 'submit', input_risk: true })])
+    const result = await run()
+    assert.equal(result.state.reason, 'budget_exhausted', result.details)
+    assert.match(result.state.recovery, /device time or verification reserve/)
+    const log = join(kb, 'executions.jsonl')
+    // Fast plus both reserved probes and verification cost 125 s. Starting
+    // the first full process with those reservations needs 150 s remaining.
+    if (deviceSeconds < 125) await assert.rejects(stat(log), /ENOENT/)
+    else assert.deepEqual((await lines(log)).map(e => e.operation), ['probe'])
+  })
+}
+
+test('an investigation cannot spend the device allowance for the promised regression', async t => {
+  const { faux, run, kb } = await fixture(t, 'repair', { deviceSeconds: 137, fullSeconds: 40, probeSeconds: 10 })
+  faux.setResponses([...initial('ASYNC_BAD'), consult, comparison(),
+    json({ verdict: 'unresolved', evidence: [], scope: '038', next_check: 'recheck the remaining allowance' }), stop])
+  const result = await run()
+  const denied = result.decisions.find(d => d.event === 'denied' && d.name === 'compare_runs')
+  assert.match(denied.reason, /device time or verification reserve/)
+  assert.equal(denied.before.budget.deviceSeconds, denied.after.budget.deviceSeconds)
+  assert.ok(!(await lines(join(kb, 'executions.jsonl'))).some(e => e.traces.includes('/compare-')))
+  assert.equal(result.state.paused, true)
+})
+
+test('source mutations invalidate frozen acceptance and version-scoped advice; a failed repair cannot publish an older package', async t => {
+  const { faux, run, workspace } = await fixture(t)
+  faux.setResponses([...initial('NEW_BAD'), tool('write', { path: 'solution_spec.json', content: '{"sources":[]}' }), submit, stop])
+  const result = await run()
+  const editEvent = result.decisions.find(d => d.event === 'tool' && d.name === 'write' && d.before.version)
+  assert.ok(editEvent.before.candidate_sha256 && !editEvent.after.candidate_sha256)
+  assert.equal(result.state.reason, 'no_verifiable_solution', result.details)
+  assert.deepEqual(result.state.counterexamples, ['case-038'])
+  assert.equal(result.state.best.passed, 9)
+  assert.equal(result.decisions.filter(d => d.event === 'full').length, 1)
+  await assert.rejects(stat(join(workspace, 'solution.json')), /ENOENT/)
+})
+
+async function streamingLauncher(t: TestContext, scenario: 'success' | 'retry_budget' | 'missing_tokenizer') {
+  const { workspace, kb, root } = await fixture(t, 'streaming')
+  await writeFile(join(workspace, 'solution.json'), 'PRIVATE_PRIOR_ARTIFACT')
+  await writeFile(join(workspace, 'solution_spec.json'), 'PRIVATE_PRIOR_ARTIFACT')
+  await writeFile(join(workspace, 'history.md'), 'PRIVATE_PRIOR_ARTIFACT')
+  const calls: any[] = []
+  const tokenized: any[] = []
+  const server = createServer(async (req, res) => {
+    let data = ''
+    for await (const chunk of req) data += chunk
+    const payload = JSON.parse(data)
+    if (req.url === '/tokenize') {
+      tokenized.push(payload)
+      if (scenario === 'missing_tokenizer') {
+        res.writeHead(404)
+        return res.end()
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      return res.end(JSON.stringify({ count: 400 + tokenized.length, max_model_len: 16384 }))
+    }
+    if (req.url !== '/v1/chat/completions') { res.writeHead(404); return res.end() }
+    const i = calls.push(payload)
+    const write = (path: string, content: string) => ({
+      tool_calls: [{ index: 0, id: 'write' + i, type: 'function', function: { name: 'write', arguments: JSON.stringify({ path, content }) } }],
+    })
+    const delta = [
+      { content: 'invalid json' }, { content: JSON.stringify({ algorithm: 'vector', precision: 'fp32', tiling: 'same size' }) },
+      write('solution_spec.json', JSON.stringify(spec)), write('sources/main.py', source('OK')),
+      { content: '{"action":"submit"}' },
+    ][i - 1] ?? { content: '{"action":"stop"}' }
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    const emit = (body: unknown) => res.write('data: ' + JSON.stringify(body) + '\n\n')
+    const response = (delta: unknown, finish_reason: string | null = null) => emit({
+      id: 'fixture' + i, created: 1, object: 'chat.completion.chunk', model: 'qwen3.8-27b',
+      choices: [{ index: 0, delta, finish_reason }],
+    })
+    response({ role: 'assistant', reasoning_content: 'fixture-marker-' + i })
+    response(delta)
+    response({}, 'tool_calls' in delta ? 'tool_calls' : 'stop')
+    emit({ id: 'fixture' + i, choices: [], usage: { prompt_tokens: 400 + i, completion_tokens: 40, total_tokens: 440 + i } })
+    res.end('data: [DONE]\n\n')
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => { server.closeAllConnections(); server.close() })
+  const address = server.address()
+  assert.ok(address && typeof address === 'object')
+  const execute = promisify(execFile)
+  const pythonBin = (await execute(python, ['-c', 'import sys; print(sys.executable)'])).stdout.trim()
+  const output = join(root, 'launcher')
+  const budget = join(root, 'limits.json')
+  await writeFile(budget, JSON.stringify({ window: 16384, generation: 2048,
+    ...(scenario === 'retry_budget' ? { tokens: 2450 } : {}) }))
+  const args = [join(repository, 'src/workflow/run_operator.sh'), workspace, kb, '--workflow', 'controlled',
+    '--python', pythonBin, '--operator-output-dir', output, '--run-id', 'stream', '--target-soc', 'Ascend910B',
+    '--controlled-budget', budget, '--base-url', 'http://127.0.0.1:' + address.port + '/v1']
+  const command = await execute('bash', args, { timeout: 40000, maxBuffer: 1024 * 1024 * 4,
+    env: { ...process.env, SEAM_AGENT_TMPDIR: root } }).catch(e => e)
+  const snapshot = await parse(join(output, 'run-root/stream/state.json'))
+  return { snapshot, calls, tokenized, command, output }
+}
+
+test('launcher and local streaming endpoint: Qwen fields, replay, tool definitions, JSON retry and token usage cross the wire', async t => {
+  const { snapshot, calls, tokenized, command, output } = await streamingLauncher(t, 'success')
+  assert.equal(snapshot.status, 'complete', JSON.stringify([snapshot.state.controlled, command.stderr]))
+  assert.equal(calls.length, 5)
+  assert.equal(tokenized.length, calls.length)
+  for (const [index, payload] of calls.entries()) {
+    assert.equal(payload.max_tokens, 2048)
+    assert.equal(payload.reasoning_effort, 'xhigh')
+    assert.equal(payload.chat_template_kwargs.enable_thinking, true)
+    assert.equal(payload.chat_template_kwargs.preserve_thinking, true)
+    assert.equal(payload.chat_template_kwargs.reasoning_effort, 'xhigh')
+    assert.equal(payload.stream_options.include_usage, true)
+    assert.deepEqual(payload.messages, tokenized[index].messages)
+    assert.deepEqual(payload.tools, tokenized[index].tools)
+    assert.doesNotMatch(JSON.stringify(payload), /PRIVATE_PRIOR_ARTIFACT/)
+    assert.deepEqual(payload.tools.map((t: any) => t.function.name), roleTools.developer)
+  }
+  assert.ok(calls[1].messages.some((m: any) => m.reasoning_content === 'fixture-marker-1'))
+  assert.ok(calls[4].messages.some((m: any) => m.reasoning_content === 'fixture-marker-4'))
+  assert.ok(calls[4].messages.some((m: any) => m.role === 'tool' && m.content.includes('solution_spec.json')))
+  assert.equal(snapshot.state.controlled.budget.tokens, 2000000 - (440 * 5 + 15))
+  await assert.rejects(stat(join(output, 'workspace/history.md')), /ENOENT/)
+})
+
+test('a JSON correction request is counted and denied before transmission when it would exceed the token budget', async t => {
+  const { snapshot, calls, tokenized, output } = await streamingLauncher(t, 'retry_budget')
+  assert.equal(snapshot.status, 'failed', JSON.stringify(snapshot.state.controlled))
+  assert.equal(snapshot.state.controlled.reason, 'budget_exhausted')
+  assert.equal(snapshot.state.controlled.budget.tokens, 2450 - 441)
+  assert.equal(tokenized.length, 2)
+  assert.equal(calls.length, 1)
+  await assert.rejects(stat(join(output, 'workspace/solution.json')), /ENOENT/)
+})
+
+test('a real provider without a tokenizer is blocked before any generation or write', async t => {
+  const { snapshot, calls, tokenized, output } = await streamingLauncher(t, 'missing_tokenizer')
+  assert.equal(snapshot.status, 'blocked', JSON.stringify(snapshot.state.controlled))
+  assert.match(snapshot.state.controlled.recovery, /tokenize HTTP 404/)
+  assert.equal(tokenized.length, 1)
+  assert.equal(calls.length, 0)
+  await assert.rejects(stat(join(output, 'workspace/solution.json')), /ENOENT/)
+})
+
+test('missing or blocked device detection cannot be overwritten by configuration', async t => {
+  const { run, faux, kb } = await fixture(t)
+  await writeFile(join(kb, '.venv/bin/python'), '#!/bin/sh\necho False\n')
+  const result = await run()
+  assert.equal(result.status, 'blocked', result.details)
+  assert.equal(result.state.reason, 'runtime_unavailable')
+  assert.equal((await parse(join(result.directory, '../state.json'))).state.phase_1_5_operator_runtime_configure.configuration_status, 'ready')
+  assert.equal(faux.state.callCount, 0)
+})
+
+test('a new baseline with different input fingerprints remains blocked', async t => {
+  const { run, faux } = await fixture(t, 'inconsistent')
+  faux.setResponses(scoped('INCOMPARABLE'))
+  const result = await run()
+  assert.equal(result.status, 'blocked', result.details)
+  assert.equal(result.state.reason, 'incomparable_baseline')
+  assert.equal(result.state.paused, true)
+})
+
+test('a stable contrast using different input bytes cannot lift the original pause', async t => {
+  const { run, faux, workspace } = await fixture(t, 'input_drift')
+  faux.setResponses([
+    ...initial('ASYNC_BAD'), comparison(),
+    ctx => {
+      const result = JSON.parse(lastBody(ctx))
+      return resume(result.candidate_sha256, result.id)
+    },
+    edit('ASYNC_BAD', 'WRONG_VERSION'), stop,
+  ])
+  const result = await run()
+  assert.equal(result.status, 'failed', result.details)
+  assert.equal(result.state.paused, true)
+  assert.equal(await readFile(join(workspace, 'sources/main.py'), 'utf8'), source('ASYNC_BAD'))
+  assert.ok(result.decisions.some(d => d.reason === 'resume_evidence_insufficient'))
+  assert.equal(result.decisions.find(d => d.event === 'comparison').applies_to_pause, false)
+})
+
+for (const [scenario, reason] of [
+  ['regression_build', 'regression_unavailable'], ['regression_input', 'missing_async_regression'],
+  ['regression_device', 'missing_async_regression'],
+] as const) {
+  test('a required async regression cannot be skipped after release: ' + scenario, async t => {
+    const { run, faux, kb, workspace } = await fixture(t, scenario)
+    faux.setResponses([...initial('ASYNC_BAD'), comparison(),
+      ctx => {
+        const result = JSON.parse(lastBody(ctx))
+        return resume(result.candidate_sha256, result.id)
+      },
+      edit('ASYNC_BAD', 'FIXED'), submit,
+    ])
+    const result = await run()
+    assert.equal(result.status, 'blocked', result.details)
+    assert.equal(result.state.reason, reason)
+    assert.ok(result.decisions.some(d => d.resume?.authorized))
+    assert.equal((await lines(join(kb, 'executions.jsonl'))).filter(e => e.operation === 'full').length, 1)
+    await assert.rejects(stat(join(workspace, 'solution.json')), /ENOENT/)
+  })
+}
+
+test('an input comparison changes only whether the reference receives a separate copy', async t => {
+  const { run, faux } = await fixture(t, 'shared')
+  let contrast: any
+  faux.setResponses([
+    ...initial('ALTERNATIVE'),
+    tool('compare_runs', { uuid: 'case-038', factor: 'inputs', prediction: 'a shared input hides a failure',
+      falsifier: 'different input storage also passes' }),
+    ctx => { contrast = JSON.parse(lastBody(ctx)); return stop },
+  ])
+  const result = await run()
+  assert.equal(result.state.reason, 'no_verifiable_solution', result.details)
+  assert.equal(contrast.stable && contrast.comparable, true)
+  assert.equal(contrast.fix_direction, 'inputs')
+  assert.deepEqual(contrast.measured.map((r: any) => r.independent_inputs), [false, true, false, true])
+  assert.ok(contrast.measured.every((r: any) => r.sync === 'async' && r.order.length === 1 &&
+    r.input_sha256 === contrast.measured[0].input_sha256 && r.library_sha256 === contrast.measured[0].library_sha256))
+})
+
+for (const scenario of ['order', 'order_drift']) {
+  test('an order comparison must retain every other workload and its input fingerprint: ' + scenario, async t => {
+    const { run, faux, kb } = await fixture(t, scenario)
+    let contrast: any
+    faux.setResponses([
+      ...initial('ORDER_BAD'),
+      tool('compare_runs', { uuid: 'case-038', factor: 'order', prediction: 'fails after preceding calls',
+        falsifier: 'fails when it is the first workload' }),
+      ctx => { contrast = JSON.parse(lastBody(ctx)); return stop },
+    ])
+    const result = await run()
+    assert.equal(result.state.reason, 'no_verifiable_solution', result.details)
+    assert.equal(result.state.paused, true)
+    assert.equal(contrast.comparable, scenario === 'order')
+    assert.equal(contrast.fix_direction, scenario === 'order' ? 'order' : undefined)
+    const trials = (await lines(join(kb, 'executions.jsonl'))).filter(e => e.traces.includes('/compare-'))
+    assert.equal(trials.length, 4)
+    assert.ok(trials.every(e => e.uuids.length === 10 && e.sync === 'async'))
+    assert.deepEqual(trials[1].uuids, ['case-038', ...trials[0].uuids.filter((id: string) => id !== 'case-038')])
+  })
+}
+
+test('release checks reject a single pair, another hash, a wrong repair direction and blocking-only regression', async t => {
+  const { run, faux, workspace } = await fixture(t)
+  let correct: Record<string, unknown> = {}
+  faux.setResponses([
+    ...initial('ASYNC_BAD'), comparison(1),
+    ctx => {
+      const result = JSON.parse(lastBody(ctx))
+      return resume(result.candidate_sha256, result.id)
+    },
+    comparison(2),
+    ctx => {
+      const result = JSON.parse(lastBody(ctx))
+      correct = { action: 'resume', candidate_sha256: result.candidate_sha256, evidence_id: result.id,
+        fix_direction: 'synchronization', repair: 'submit on the active stream', regression: { uuid: 'case-038', sync: 'async' } }
+      return json({ ...correct, candidate_sha256: 'a'.repeat(64) })
+    },
+    () => json({ ...correct, fix_direction: 'order' }),
+    () => json({ ...correct, regression: { uuid: 'case-038', sync: 'blocking' } }),
+    edit('ASYNC_BAD', 'INVALID'), stop,
+  ])
+  const result = await run()
+  assert.equal(result.state.reason, 'no_verifiable_solution', result.details)
+  assert.equal(result.state.paused, true)
+  const reviews = result.decisions.filter(d => d.event === 'review' && d.reason === 'resume_evidence_insufficient')
+  assert.equal(reviews.length, 4)
+  assert.ok(reviews.every(d => d.after.paused && !d.after.can_edit))
+  assert.equal(await readFile(join(workspace, 'sources/main.py'), 'utf8'), source('ASYNC_BAD'))
+})
+
+test('the oracle can inspect the frozen source and trace but cannot browse unrelated evidence or change it', async t => {
+  const { run, faux, workspace } = await fixture(t)
+  let observation = ''
+  const received: string[] = []
+  faux.setResponses([
+    ...initial('NEW_BAD'), consult,
+    ctx => {
+      const ticket = JSON.parse(lastBody(ctx).split('\n').at(-2)!)
+      observation = ticket.evidence.find((id: string) => id.startsWith('eval-'))
+      return tool('evidence', { id: ticket.available_snapshot, file: 'sources/main.py' })
+    },
+    ctx => { received.push(lastBody(ctx)); return tool('evidence', { id: observation, file: 'traces' }) },
+    ctx => { received.push(lastBody(ctx)); return tool('evidence', { id: 'research' }) },
+    ctx => { received.push(lastBody(ctx)); return tool('write', { path: 'sources/main.py', content: 'UNAUTHORIZED' }) },
+    ctx => { received.push(lastBody(ctx))
+      return json({ verdict: 'narrowed', evidence: [observation], scope: '038', next_check: 'inspect the boundary' }) },
+    stop,
+  ])
+  const result = await run()
+  assert.equal(result.state.reason, 'no_verifiable_solution', result.details)
+  assert.match(received[0]!, /NEW_BAD/)
+  assert.match(received[1]!, /Trace original: mismatch at K=38/)
+  assert.match(received[2]!, /not in this commission/)
+  assert.match(received[3]!, /not found|unknown tool|not available/i)
+  assert.equal(await readFile(join(workspace, 'sources/main.py'), 'utf8'), source('NEW_BAD'))
+})
+
+test('alternating regressions commission an investigation without revoking edits', async t => {
+  const { run, faux } = await fixture(t)
+  faux.setResponses([
+    ...initial('NEW_BAD'), edit('NEW_BAD', 'ALTERNATIVE'), submit, edit('ALTERNATIVE', 'NEW_BAD V3'), submit,
+    json({ verdict: 'unresolved', evidence: [], scope: 'cycle', next_check: 'inspect branch' }), edit('NEW_BAD V3', 'FIXED'), submit,
+  ])
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  assert.equal(result.decisions.filter(d => d.event === 'session' && d.role === 'oracle').length, 1)
+  assert.ok(result.decisions.every(d => !d.after.paused))
+})
+
+test('an algorithm change while paused rebuilds developer chat but does not release the lock', async t => {
+  const { run, faux, workspace } = await fixture(t)
+  faux.setResponses([...initial('ASYNC_BAD'), json({ action: 'replan', reason: 'different layout' }), plan,
+    edit('ASYNC_BAD', 'SHOULD_FAIL'), stop])
+  const result = await run()
+  assert.equal(result.status, 'failed', result.details)
+  const next = result.decisions.find(d => d.event === 'session' && d.reason === 'algorithm-2')
+  assert.ok(next.after.paused)
+  assert.equal(await readFile(join(workspace, 'sources/main.py'), 'utf8'), source('ASYNC_BAD'))
+  assert.equal(result.state.paused, true)
+})
+
+test('an incompatible rollback reopens a fresh conversation and requires new evaluations', async t => {
+  const { run, faux, workspace, controller } = await fixture(t)
+  let first = ''
+  faux.setResponses([
+    ...initial('NEW_BAD'),
+    ctx => { first = JSON.parse(lastBody(ctx).split('\n').at(-2)!).candidate_sha256; return edit('NEW_BAD', 'ALTERNATIVE') },
+    submit, () => json({ action: 'rollback', candidate_sha256: first, incompatible: true }),
+    edit('NEW_BAD', 'FIXED'), submit,
+  ])
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  assert.ok(result.decisions.some(d => d.reason === 'rollback_requires_revalidation'))
+  assert.notEqual(first, result.state.candidate_sha256)
+  assert.equal(result.decisions.filter(d => d.event === 'session').length, 2)
+  assert.equal(await readFile(join(workspace, 'sources/main.py'), 'utf8'), source('FIXED'))
+  assert.deepEqual(await controller.restoreChat('fixture'), result.sessions)
+  await controller.closeChat('fixture')
+})
+
+for (const trigger of ['replay', 'compare_runs', 'oracle']) {
+  test('opposing evidence from ' + trigger + ' pauses edits before the next tool', async t => {
+    const { faux, workspace, run } = await fixture(t, 'explicit')
+    const experiment = trigger === 'replay' ? tool('replay', { uuid: 'case-038', sync: 'blocking' }) : comparison()
+    faux.setResponses([...initial('ASYNC_BAD'),
+      ...(trigger === 'oracle' ? [consult, experiment,
+        json({ verdict: 'unresolved', evidence: [], scope: 'one case', next_check: 'inspect comparison' })] : [experiment]),
+      edit('ASYNC_BAD', 'BYPASS'), submit, stop])
+    const result = await run()
+    const event = result.decisions.find(d => d.event === 'tool' && d.name === (trigger === 'replay' ? trigger : 'compare_runs'))
+    assert.ok(!event.before.paused && event.after.paused, result.details)
+    assert.equal(event.after.pause.uuid, 'case-038')
+    assert.equal(event.after.pause.evidence.length, 2)
+    assert.ok(result.decisions.some(d => d.event === 'denied' && d.name === 'edit' && d.before.paused))
+    assert.ok(result.decisions.some(d => d.reason === 'paused_submission_rejected'))
+    assert.equal(result.state.paused, true)
+    assert.equal(await readFile(join(workspace, 'sources/main.py'), 'utf8'), source('ASYNC_BAD'))
+  })
+}
+
+test('an incomparable explicit replay denies edits until the host obtains a fresh baseline', async t => {
+  const { run, faux, workspace } = await fixture(t, 'explicit_drift')
+  faux.setResponses([...initial('NEW_BAD'), tool('replay', { uuid: 'case-038', sync: 'blocking' }),
+    edit('NEW_BAD', 'BYPASS'), submit, edit('NEW_BAD', 'FIXED'), submit])
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  const denied = result.decisions.find(d => d.event === 'denied' && d.name === 'edit')
+  assert.equal(denied.before.pause.reason, 'comparison_pending')
+  assert.ok(result.decisions.some(d => d.event === 'baseline' && d.before.paused && !d.after.paused))
+  assert.equal(await readFile(join(workspace, 'sources/main.py'), 'utf8'), source('FIXED'))
+})
+
+test('a comparable replacement for one UUID leaves the second conflict paused', async t => {
+  const { run, faux, workspace } = await fixture(t, 'multiple_conflicts')
+  faux.setResponses([...scoped('OK'), edit('OK', 'BYPASS'), stop])
+  const result = await run()
+  const baseline = result.decisions.find(d => d.event === 'baseline')
+  assert.equal(baseline.before.pause.uuid, 'case-037')
+  assert.equal(baseline.after.pause.uuid, 'case-038')
+  assert.equal(result.state.pause.reason, 'conflicting_observations')
+  assert.ok(result.decisions.some(d => d.event === 'denied' && d.name === 'edit'))
+  assert.equal(await readFile(join(workspace, 'sources/main.py'), 'utf8'), source('OK'))
+})
+
+test('two comparable conflicts need two releases and two exact async regressions', async t => {
+  const { run, faux, kb, workspace } = await fixture(t, 'two_pauses')
+  const authorize = (ctx: TranscriptContext) => {
+    const pair = JSON.parse(lastBody(ctx))
+    return resume(pair.candidate_sha256, pair.id, pair.uuid)
+  }
+  faux.setResponses([...scoped('PENDING'), comparison(2, 'case-037'), authorize,
+    edit('PENDING', 'BYPASS'), comparison(), authorize, edit('PENDING', 'FIXED'), submit])
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  const releases = result.decisions.filter(d => d.resume?.authorized)
+  assert.deepEqual(releases.map(d => d.before.pause.uuid), ['case-037', 'case-038'])
+  assert.deepEqual(releases.map(d => d.after.can_edit), [false, true])
+  const denied = result.decisions.find(d => d.name === 'edit' && d.event === 'denied')
+  assert.equal(denied.before.pause.uuid, 'case-038')
+  const checks = (await lines(join(kb, 'executions.jsonl'))).filter(e => e.traces.includes('/regression-'))
+  assert.deepEqual(checks.map(e => e.uuids), [['case-037'], ['case-038']])
+  assert.equal(await readFile(join(workspace, 'sources/main.py'), 'utf8'), source('FIXED'))
+})
+
+test('an unobserved device cannot be inferred from a lease to authorize a repair', async t => {
+  const { run, faux, workspace } = await fixture(t, 'missing_device')
+  let evidence = ''
+  faux.setResponses([...initial('ASYNC_BAD'), comparison(),
+    ctx => {
+      const pair = JSON.parse(lastBody(ctx))
+      evidence = pair.evidence[0]
+      return resume(pair.candidate_sha256, pair.id)
+    },
+    edit('ASYNC_BAD', 'BYPASS'), stop])
+  const result = await run()
+  const row = (await parse(join(result.directory, 'records', evidence + '.json'))).rows[0]
+  assert.equal(row.requested.device, 0)
+  assert.equal(row.device, null)
+  assert.ok(row.missing.includes('device'))
+  assert.ok(result.state.paused && result.decisions.some(d => d.reason === 'resume_evidence_insufficient'))
+  assert.equal(await readFile(join(workspace, 'sources/main.py'), 'utf8'), source('ASYNC_BAD'))
+})
+
+test('publication rechecks the original files from the authorized async regression', async t => {
+  const { run, faux, workspace } = await fixture(t, 'changed_regression')
+  faux.setResponses([...initial('ASYNC_BAD'), comparison(),
+    ctx => {
+      const pair = JSON.parse(lastBody(ctx))
+      return resume(pair.candidate_sha256, pair.id)
+    },
+    edit('ASYNC_BAD', 'FIXED'), submit])
+  const result = await run()
+  assert.equal(result.status, 'blocked', result.details)
+  assert.match(result.state.recovery, /evaluation artifact changed: traces/)
+  await assert.rejects(stat(join(workspace, 'solution.json')), /ENOENT/)
+})
+
+for (const [scenario, repeats] of [['probe_risk', 2], ['input_contrast', 2], ['input_contrast', 1]] as const) {
+  test('input risk from ' + repeats + ' pair(s) survives ' + (scenario === 'probe_risk' ? 'resubmission' : 'repair'), async t => {
+    const { run, faux, kb, workspace } = await fixture(t, scenario)
+    faux.setResponses([...initial(scenario === 'probe_risk' ? 'OK' : 'ALTERNATIVE'),
+      tool('compare_runs', { uuid: 'case-038', factor: 'inputs', prediction: 'shared storage masks a failure',
+        falsifier: 'separate copies pass', repeats }),
+      ...(scenario === 'probe_risk' ? [] : [edit('ALTERNATIVE', 'FIXED')]), submit])
+    const result = await run()
+    assert.equal(result.state.reason, 'shared_input_false_pass', result.details)
+    const versions = result.decisions.filter(d => d.event === 'pack').map(d => d.after.candidate_sha256)
+    assert.equal(versions.length, 2)
+    assert.equal(versions[0] === versions[1], scenario === 'probe_risk')
+    const trial = (await lines(join(kb, 'executions.jsonl'))).at(-1)
+    assert.equal(trial.operation, 'independent')
+    assert.equal(trial.uuids.length, 10)
+    await assert.rejects(stat(join(workspace, 'solution.json')), /ENOENT/)
+  })
+}
+
+test('public workload order survives numeric-looking UUIDs in the card and independent check', async t => {
+  const { faux, workspace, kb, run } = await fixture(t, 'independent_ok')
+  const ids = ['20', '1', '3', '2', 'case-038']
+  await writeFile(join(workspace, 'workload.jsonl'), ids.map(uuid => JSON.stringify({ uuid })).join('\n') + '\n')
+  faux.setResponses(initial('OK'))
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  assert.deepEqual((await parse(join(result.directory, 'card.json'))).order, ids)
+  assert.deepEqual((await lines(join(kb, 'executions.jsonl'))).at(-1).uuids, ids)
+})
+
+
+test('a consultation after an edit cannot cite evaluations of the previous snapshot', async t => {
+  const { run, faux } = await fixture(t)
+  let evaluation = ''
+  let ticket = ''
+  let reply = ''
+  faux.setResponses([...initial('NEW_BAD'),
+    ctx => {
+      evaluation = JSON.parse(lastBody(ctx).split('\n').at(-2)!).evidence.find((id: string) => id.startsWith('eval-'))
+      return edit('NEW_BAD', 'UNFROZEN')
+    }, consult,
+    ctx => {
+      ticket = lastBody(ctx)
+      return json({ verdict: 'answered', evidence: [evaluation], finding: 'stale-conclusion', scope: 'new source', next_check: 'submit' })
+    },
+    ctx => { reply = lastBody(ctx); return stop }])
+  const result = await run()
+  assert.match(evaluation, /^eval-/)
+  assert.ok(!ticket.includes(evaluation))
+  assert.doesNotMatch(ticket, /Trace original: mismatch/)
+  assert.doesNotMatch(reply, /stale-conclusion/)
+  assert.ok(result.decisions.some(d => d.reason === 'rejected_advice'))
+})
+
+test('a second investigator may inspect an observation but cannot open the previous prediction', async t => {
+  const { run, faux } = await fixture(t)
+  let comparisonId = ''
+  let observationId = ''
+  const seen: string[] = []
+  faux.setResponses([...initial('NEW_BAD'), consult,
+    tool('compare_runs', { uuid: 'case-038', factor: 'blocking', prediction: 'private-hypothesis',
+      falsifier: 'private-disproof' }),
+    ctx => {
+      const result = JSON.parse(lastBody(ctx))
+      comparisonId = result.id
+      observationId = result.evidence[0]
+      return json({ verdict: 'unresolved', evidence: [comparisonId], scope: 'private-advice', next_check: 'verify dtype' })
+    },
+    json({ action: 'consult', question: 'Inspect dtype on 038', criterion: 'Use measured rows' }),
+    ctx => { seen.push(lastBody(ctx)); return tool('evidence', { id: comparisonId }) },
+    ctx => { seen.push(lastBody(ctx)); return tool('evidence', { id: observationId }) },
+    ctx => {
+      seen.push(lastBody(ctx))
+      return json({ verdict: 'narrowed', evidence: [observationId], scope: '038 only', next_check: 'inspect casts' })
+    }, stop])
+  const result = await run()
+  assert.equal(result.state.reason, 'no_verifiable_solution', result.details)
+  assert.equal(seen.length, 3)
+  assert.ok(!seen[0]!.includes(comparisonId) && seen[0]!.includes(observationId))
+  assert.match(seen[1]!, /not in this commission/)
+  assert.match(seen[2]!, /INCORRECT_NUMERICAL/)
+  assert.doesNotMatch(seen.join(' '), /private-hypothesis|private-disproof|private-advice/)
+})
+
+test('an outer build phase timeout preserves the frozen version, budget, and recovery instructions', async t => {
+  const { run, faux, workspace } = await fixture(t, 'slow_build', {}, 1.5)
+  faux.setResponses(initial('OK'))
+  const result = await run()
+  assert.equal(result.status, 'failed', result.details)
+  assert.equal(result.state.reason, 'budget_exhausted')
+  assert.match(result.state.recovery, /controlled_compile.*timed out/)
+  assert.equal(result.state.budget.builds, 39)
+  const version = await parse(join(result.directory, 'records', result.state.version + '.json'))
+  assert.equal(version.candidate_sha256, result.state.candidate_sha256)
+  const terminal = result.decisions.at(-1)
+  assert.equal(terminal.after.outcome, 'failed')
+  assert.equal(terminal.after.can_edit, false)
+  assert.deepEqual(terminal.allowed_next, [])
+  assert.equal((await parse(join(result.directory, 'authority.json'))).outcome, 'failed')
+  await assert.rejects(stat(join(workspace, 'solution.json')), /ENOENT/)
+})
+
+test('an unfit compact handoff stops without looping or charging a model call', async t => {
+  const { run } = await fixture(t, 'window', { window: 500, generation: 450 })
+  const result = await run()
+  assert.equal(result.state.reason, 'context_window_exceeded', result.details)
+  assert.equal(result.state.budget.tokens, 2_000_000)
+  assert.equal(result.decisions.filter(d => d.event === 'session' && d.reason === 'window').length, 1)
+})
+
+for (const scenario of ['order', 'predecessor_drift']) {
+  test('a required order regression preserves the failing batch and all inputs: ' + scenario, async t => {
+    const { run, faux, kb } = await fixture(t, scenario)
+    let original: string[] = []
+    faux.setResponses([...initial('ORDER_BAD'),
+      tool('compare_runs', { uuid: 'case-038', factor: 'order', prediction: 'depends on prior calls',
+        falsifier: 'fails even when first' }),
+      ctx => {
+        const pair = JSON.parse(lastBody(ctx))
+        original = pair.measured[0].order
+        return json({ action: 'resume', candidate_sha256: pair.candidate_sha256, evidence_id: pair.id,
+          fix_direction: 'order', repair: 'reset queue state before processing the next case',
+          regression: { uuid: 'case-038', sync: 'async' } })
+      },
+      edit('ORDER_BAD', 'FIXED'), submit])
+    const result = await run()
+    assert.equal(result.state.reason, scenario === 'order' ? 'verified_twice' : 'missing_async_regression', result.details)
+    assert.equal(original.indexOf('case-038'), 8)
+    const events = await lines(join(kb, 'executions.jsonl'))
+    const regression = events.find(e => e.traces.includes('/regression-'))
+    assert.deepEqual(regression.uuids, original)
+    assert.equal(regression.sync, 'async')
+    assert.equal(events.filter(e => e.operation === 'full').length, scenario === 'order' ? 3 : 1)
+  })
+}
+
+test('auto mode leases the original device for both the comparison and its exact failing singleton regression', async t => {
+  const { run, faux, root, kb } = await fixture(t, 'auto')
+  process.env.SEAM_NPU_POOL = '3,4'
+  const pool = join(root, 'pool')
+  await mkdir(pool)
+  const cooldown = JSON.stringify({ until: Date.now() / 1000 + 60 })
+  await writeFile(join(pool, 'card_4.cooldown'), cooldown)
+  faux.setResponses([...initial('ASYNC_BAD'),
+    async () => {
+      await writeFile(join(pool, 'card_3.cooldown'), cooldown)
+      await rm(join(pool, 'card_4.cooldown'))
+      return comparison()
+    },
+    ctx => {
+      const pair = JSON.parse(lastBody(ctx))
+      return resume(pair.candidate_sha256, pair.id)
+    },
+    edit('ASYNC_BAD', 'FIXED'), submit])
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  const events = await lines(join(kb, 'executions.jsonl'))
+  const contrast = events.filter(e => e.traces.includes('/compare-'))
+  const regression = events.filter(e => e.traces.includes('/regression-'))
+  assert.equal(contrast.length, 4)
+  assert.equal(regression.length, 1)
+  for (const trial of [...contrast, ...regression]) {
+    assert.deepEqual(trial.uuids, ['case-038'])
+    assert.equal((await lines(trial.traces))[0].provenance.device, 3)
+  }
+  assert.equal(regression[0].sync, 'async')
+})

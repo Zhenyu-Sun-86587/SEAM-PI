@@ -13,6 +13,12 @@ for (const file of targets) {
   try {
     const workflow = parse(await readFile(file, 'utf8')) as Workflow
     checkOperatorWorkflow(workflow, { containerBackend: (workflow.execution_backend as { mode?: string } | undefined)?.mode === 'container' })
+    if (workflow.name === 'npu_kernelbench_controlled') {
+      for (const phase of workflow.phases.filter(p => p.type === 'llm')) {
+        const template = await readFile(resolve(directory, 'prompts', phase.prompt_template + '.md'), 'utf8')
+        if (!template.includes('{brief}')) throw new Error('Missing Controlled briefing in ' + phase.prompt_template)
+      }
+    }
     console.log(JSON.stringify({ file, compatible: true }))
   } catch (error) {
     failures++
