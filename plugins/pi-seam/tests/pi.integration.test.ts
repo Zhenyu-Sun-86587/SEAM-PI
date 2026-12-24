@@ -7,9 +7,9 @@ import { fileURLToPath } from 'node:url'
 import { createFauxCore, fauxAssistantMessage, fauxToolCall, getCurrentTools } from '@earendil-works/pi-ai'
 import { SessionManager } from '@earendil-works/pi-coding-agent'
 import { stringify } from 'yaml'
-import { createWorkflowTool, SeamController, type ControllerConfig } from '../src/plugin.js'
-import { buildWorkflowPackage } from '../src/workflow-package.js'
-import type { Data, Phase } from '../src/types.js'
+import { createWorkflowTool, SeamController, type ControllerConfig } from '../src/workflow/plugin.js'
+import { buildWorkflowPackage } from '../src/workflow/workflow-package.js'
+import type { Data, Phase } from '../src/workflow/types.js'
 
 const repository = fileURLToPath(new URL('../../../', import.meta.url))
 const phase = (id: string, agent = 'engineer'): Phase => ({

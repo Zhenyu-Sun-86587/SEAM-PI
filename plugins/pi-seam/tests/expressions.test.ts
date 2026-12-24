@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import { parse } from 'yaml'
-import { conditionDecision, reference, resolve } from '../src/expressions.js'
-import type { Scope, Workflow } from '../src/types.js'
+import { conditionDecision, reference, resolve } from '../src/workflow/expressions.js'
+import type { Scope, Workflow } from '../src/workflow/types.js'
 
 const scope: Scope = {
   state: { shared: 'state', phase: { ok: true } }, context: { shared: 'context', zero: 0, quoted: "x' or true or 'x", numericText: '3' },
@@ -58,7 +58,7 @@ test('phase modes differ in precedence and syntax; stop conditions always use lo
 })
 
 test('KernelBench phase and stop conditions select the expected repair path in both modes', async () => {
-  const workflow = parse(await readFile(new URL('../../../src/workflows/npu_kernelbench_custom_op.yaml', import.meta.url), 'utf8')) as Workflow
+  const workflow = parse(await readFile(new URL('../../../src/workflow/npu_kernelbench_custom_op.yaml', import.meta.url), 'utf8')) as Workflow
   const loop = workflow.sub_workflows!.operator_repair_loop!
   const cases = [
     { state: {}, phases: ['analyze_operator_failure', 'fix_operator', 'pack_repaired_operator'], stops: [] },

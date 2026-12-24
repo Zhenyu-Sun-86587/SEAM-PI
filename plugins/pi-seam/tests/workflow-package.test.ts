@@ -1,22 +1,21 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { stringify } from 'yaml'
-import { buildWorkflowPackage, loadWorkflowPackage, verifyPackageBindings } from '../src/workflow-package.js'
-import { generateWorkflow } from '../src/workflow-compiler.js'
-import { executePhase } from '../src/phase-executor.js'
-import type { Data, Execution, Workflow } from '../src/types.js'
+import { buildWorkflowPackage, loadWorkflowPackage, verifyPackageBindings } from '../src/workflow/workflow-package.js'
+import { generateWorkflow } from '../src/workflow/workflow-compiler.js'
+import { executePhase } from '../src/workflow/phase-executor.js'
+import type { Data, Execution, Workflow } from '../src/workflow/types.js'
 
 const workflow: Workflow = { name: 'compiled', version: 1, phases: [{ id: 'validate', type: 'builtin', operation: 'operator_task_validate', input_mapping: { task: '${context.task}' } }] }
 
-test('packages are deterministic, independent of YAML at runtime, and detect dependency drift and corruption', async context => {
+test('packages are deterministic, independent of YAML at runtime, and detect corruption', async context => {
   const root = await mkdtemp(join(tmpdir(), 'seam-package-'))
   context.after(() => rm(root, { recursive: true, force: true }))
-  await mkdir(join(root, 'src/prompts'), { recursive: true })
-  await writeFile(join(root, 'src/prompts/analyze.md'), 'original')
-  const yaml = join(root, 'workflow.yaml')
+  const yaml = join(root, 'src/workflow/fixture.yaml')
+  await mkdir(dirname(yaml), { recursive: true })
   await writeFile(yaml, stringify(workflow))
   const bundle = await buildWorkflowPackage(yaml, join(root, 'packages'), root)
   const again = await buildWorkflowPackage(yaml, join(root, 'packages'), root)
@@ -29,10 +28,34 @@ test('packages are deterministic, independent of YAML at runtime, and detect dep
   await rm(yaml)
   const loaded = await loadWorkflowPackage(bundle.directory, root)
   assert.deepEqual(loaded.stages.validate, workflow.phases[0])
-  await writeFile(join(root, 'src/prompts/analyze.md'), 'changed')
-  await assert.rejects(verifyPackageBindings(loaded, root), /dependencies changed/)
   await writeFile(join(bundle.directory, 'workflow.js'), 'return {status: "complete"}')
   await assert.rejects(loadWorkflowPackage(bundle.directory), /integrity mismatch/)
+})
+
+test('workflow packages reject drift in workflow and shared dependencies, but not autonomous code', async context => {
+  const root = await mkdtemp(join(tmpdir(), 'seam-bindings-'))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const dependencies = [
+    'src/workflow/bridge.py', 'src/workflow/prompts/analyze.md', 'src/workflow/validators/check.py',
+    'src/eval/kernel_eval.py', 'src/core/operator_solution.py', '.skills/local/SKILL.md', '.memory/skills/promoted/SKILL.md',
+    'plugins/pi-seam/src/shared/pi-agent.ts', 'plugins/pi-seam/src/workflow/pi-runtime.ts',
+    'plugins/pi-seam/dist/shared/pi-agent.js', 'plugins/pi-seam/dist/workflow/phase-executor.js', 'plugins/pi-seam/dist/workflow/workflow-worker.js',
+  ]
+  const autonomous = ['src/autonomous/agent.py', 'plugins/pi-seam/src/autonomous/agent.ts', 'plugins/pi-seam/dist/autonomous/agent.js']
+  for (const file of [...dependencies, ...autonomous]) {
+    await mkdir(dirname(join(root, file)), { recursive: true })
+    await writeFile(join(root, file), 'original')
+  }
+  const yaml = join(root, 'workflow.yaml')
+  await writeFile(yaml, stringify(workflow))
+  const bundle = await buildWorkflowPackage(yaml, join(root, 'packages'), root)
+  for (const file of autonomous) await writeFile(join(root, file), 'changed')
+  await verifyPackageBindings(bundle, root)
+  for (const file of dependencies) {
+    await writeFile(join(root, file), 'changed')
+    await assert.rejects(verifyPackageBindings(bundle, root), /dependencies changed/, file)
+    await writeFile(join(root, file), 'original')
+  }
 })
 
 test('compiler rejects invalid schemas and emits stage-specific source ranges', async () => {

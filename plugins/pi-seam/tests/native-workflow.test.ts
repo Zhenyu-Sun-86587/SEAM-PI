@@ -5,12 +5,12 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { threadId } from 'node:worker_threads'
 import { parse } from 'yaml'
-import { WorkflowEngine, type EngineOptions } from '../src/engine.js'
-import { NativeWorkflow } from '../src/native-workflow.js'
-import { compileWorkflow, generateWorkflow } from '../src/workflow-compiler.js'
-import { checkOperatorWorkflow } from '../src/preflight.js'
-import { RunStore } from '../src/store.js'
-import type { Data, Handler, Result, Runtime, Workflow } from '../src/types.js'
+import { WorkflowEngine, type EngineOptions } from '../src/workflow/engine.js'
+import { NativeWorkflow } from '../src/workflow/native-workflow.js'
+import { compileWorkflow, generateWorkflow } from '../src/workflow/workflow-compiler.js'
+import { checkOperatorWorkflow } from '../src/workflow/preflight.js'
+import { RunStore } from '../src/workflow/store.js'
+import type { Data, Handler, Result, Runtime, Workflow } from '../src/workflow/types.js'
 
 const success = (output: Data = {}): Result => ({ status: 'success', output })
 const normalize = (value: unknown) => JSON.parse(JSON.stringify(value))
@@ -60,7 +60,7 @@ async function compare(context: { after(callback: () => Promise<void>): void }, 
 }
 
 test('KernelBench resolves inputs across both repair paths and completes even if reporting fails', async context => {
-  const workflow = parse(await readFile(new URL('../../../src/workflows/npu_kernelbench_custom_op.yaml', import.meta.url), 'utf8')) as Workflow
+  const workflow = parse(await readFile(new URL('../../../src/workflow/npu_kernelbench_custom_op.yaml', import.meta.url), 'utf8')) as Workflow
   const unresolved: string[] = []
   const { native, after } = await compare(context, workflow, async execution => {
     const { phase, scope, input } = execution
@@ -76,7 +76,13 @@ test('KernelBench resolves inputs across both repair paths and completes even if
       case 'operator_artifact_initialize': return success({ initialized: true, errors: [] })
       case 'operator_artifact_pack': return success({ packed: true })
       case 'operator_artifact_validate': return success({ rebuild_required: execution.scope.loop_state.iteration === 1, candidate_evaluable: true, solution_ready: true })
-      case 'operator_kernelbench_eval': return success({ operation: phase.operation, operator_passed: iteration === 3, evaluation_status: 'completed', diagnostic_artifacts_path: '/out/diagnostics.json' })
+      case 'operator_kernelbench_eval': return success({
+        operation: phase.operation, operator_passed: iteration === 3, evaluation_status: 'completed',
+        workload_pass_rate: iteration === 2 ? 0.9 : 1, evaluation_valid: true,
+        expected_workloads: 10, total_workloads: iteration === 1 ? 4 : 10,
+        trace_complete: iteration !== 1, not_run_count: iteration === 1 ? 6 : 0,
+        feedback_path: `/out/${iteration}/feedback.json`, diagnostic_artifacts_path: '/out/diagnostics.json',
+      })
       default: return success({ repair_role: iteration === 1 ? 'operator_environment_fixer' : 'operator_fixer' })
     }
   }, {
@@ -91,6 +97,31 @@ test('KernelBench resolves inputs across both repair paths and completes even if
   ])
   assert.equal(native.calls.at(-1), 'phase_4_operator_report')
   assert.equal(after.status, 'complete')
+  const loop = after.state.phase_3_custom_op_prepare as Data
+  assert.equal(loop.feedback_path, '/out/3/feedback.json')
+  const history = loop.history as { key_fields: Data }[]
+  assert.deepEqual(history.map(({ key_fields: fields }) => [
+    fields.workload_pass_rate, fields.not_run_count, fields.trace_complete, fields.operator_passed,
+  ]), [[1, 6, false, false], [0.9, 0, true, false], [1, 0, true, true]])
+})
+
+test('a blocked candidate cannot inherit a previous evaluation or its feedback', async context => {
+  const workflow: Workflow = {
+    name: 'blocked', version: 1, terminals: { failed: '' },
+    phases: [{ id: 'repair', type: 'loop', sub_workflow: 'repair', transitions: { on_failure: 'failed' } }],
+    sub_workflows: { repair: { max_iterations: 2, phases: [
+      { id: 'evaluate_operator', type: 'builtin', operation: 'operator_kernelbench_eval' },
+    ] } },
+  }
+  const { after } = await compare(context, workflow, async ({ scope }) => scope.loop_state.iteration === 1
+    ? success({ operator_passed: false, workload_pass_rate: 1, trace_complete: false, feedback_path: '/first/feedback.json' })
+    : { status: 'failure', output: { evaluation_status: 'blocked', operator_passed: false } })
+  const loop = after.state.repair as Data
+  assert.equal(loop.evaluation_status, 'blocked')
+  assert.equal(loop.feedback_path, undefined)
+  assert.equal(loop.workload_pass_rate, undefined)
+  const history = loop.history as { key_fields: Data }[]
+  assert.deepEqual(history.map(entry => entry.key_fields.feedback_path), ['/first/feedback.json', undefined])
 })
 
 test('native worker stops on structured stagnation and preserves the same loop history', async context => {

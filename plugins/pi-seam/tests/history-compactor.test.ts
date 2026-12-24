@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert'
-import { compactHistoryEntry, summarizeHistory } from '../src/history-compactor.js'
+import { compactHistoryEntry, summarizeHistory } from '../src/workflow/history-compactor.js'
 
 test('compactHistoryEntry preserves key fields', () => {
   const stepOutputs = {

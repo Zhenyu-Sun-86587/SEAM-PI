@@ -6,9 +6,8 @@ from pathlib import Path
 import pytest
 import yaml
 
-from core.operator_benchmark import (
+from workflow.operator_benchmark import (
     _classify_timeout,
-    _evaluator_lock_path,
     _index_diagnostic_artifacts,
     _prepare_evaluation_runtime,
     _select_timeout_workload,
@@ -21,16 +20,16 @@ from core.operator_benchmark import (
     validate_operator_artifact,
     validate_operator_task,
 )
-from validators.validate_operator_env_detect import validate as validate_env
-from validators.validate_operator_evaluation import validate as validate_evaluation
-from validators.validate_operator_error_analysis import validate as validate_error_analysis
+from workflow.validators.validate_operator_env_detect import validate as validate_env
+from workflow.validators.validate_operator_evaluation import validate as validate_evaluation
+from workflow.validators.validate_operator_error_analysis import validate as validate_error_analysis
 
-SRC_DIR = Path(__file__).resolve().parents[1]
+WORKFLOW_DIR = Path(__file__).resolve().parents[1] / "workflow"
 
 
 @pytest.fixture
 def workflow() -> dict:
-    path = SRC_DIR / "workflows" / "npu_kernelbench_custom_op.yaml"
+    path = WORKFLOW_DIR / "npu_kernelbench_custom_op.yaml"
     return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
@@ -439,7 +438,7 @@ def test_candidate_manifest_detects_source_writeback_mismatch(tmp_path: Path) ->
 
 
 def test_failing_workload_digest_keeps_every_failure() -> None:
-    from core.operator_benchmark import _failing_workload_digest
+    from workflow.operator_benchmark import _failing_workload_digest
 
     traces = [
         {"workload": {"uuid": f"w{i}", "inputs": {"x": {"shape": [2], "dtype": "float16"}}},
@@ -605,32 +604,36 @@ def test_failure_manifest_marks_incomplete_evaluation(tmp_path: Path) -> None:
     assert manifest["failure_groups"][0]["representative_workloads"] == ["case-001"]
 
 
-def test_timeout_evidence_is_classified_without_hiding_the_timeout(tmp_path: Path) -> None:
-    traces = tmp_path / "traces.jsonl"
-    traces.write_text(json.dumps({"uuid": "case-001"}) + "\n", encoding="utf-8")
-    assert _classify_timeout(traces, "", "", "cleaned") == "partial_trace_timeout"
-    assert _classify_timeout(tmp_path / "missing.jsonl", "", "", "cleaned") == "no_trace_timeout"
-    assert _classify_timeout(tmp_path / "missing.jsonl", "", "Segmentation fault", "cleaned") == "host_crash"
-    assert _classify_timeout(tmp_path / "missing.jsonl", "", "devmm acl error 507035", "cleaned") == "device_memory_fault"
-    assert _classify_timeout(tmp_path / "missing.jsonl", "", "No space left on device", "cleaned") == "resource_exhausted"
+def test_timeout_evidence_is_classified_without_hiding_the_timeout() -> None:
+    assert _classify_timeout(1, "", "") == "partial_trace_timeout"
+    assert _classify_timeout(0, "", "") == "no_trace_timeout"
+    assert _classify_timeout(0, "", "Segmentation fault") == "host_crash"
+    assert _classify_timeout(0, "", "devmm acl error 507035") == "device_memory_fault"
+    assert _classify_timeout(0, "", "No space left on device") == "resource_exhausted"
 
 
-def test_evaluator_lock_is_device_scoped_when_one_device_is_visible(tmp_path: Path) -> None:
-    lock = _evaluator_lock_path(
-        tmp_path, {"ASCEND_RT_VISIBLE_DEVICES": "3"}
-    )
-    assert lock.name == ".seam-kernelbench-evaluator.3.lock"
-    assert _evaluator_lock_path(tmp_path, {"ASCEND_RT_VISIBLE_DEVICES": "0,1"}).name == ".seam-kernelbench-evaluator.lock"
+def test_trace_summary_requires_complete_workload_evidence(gelu_task: Path) -> None:
+    traces = gelu_task / "traces.jsonl"
+    row = '{"evaluation": {"status": "PASSED"}}\n'
+    traces.write_text(row + '{"evaluation":')
+    partial = summarize_traces(traces, task_dir=gelu_task)
+    assert partial["workload_pass_rate"] == 1.0
+    assert partial["expected_workloads"] == 2
+    assert partial["operator_passed"] is False
+    traces.write_text(row * 2)
+    assert summarize_traces(traces)["operator_passed"] is False
+    assert summarize_traces(traces, task_dir=gelu_task)["operator_passed"] is True
 
 
 def test_evaluation_runtime_isolated_from_base_runtime(tmp_path: Path) -> None:
     base_env = tmp_path / "base.env"
     base_env.write_text("ASCEND_OPP_PATH=/opt/opp\nTMPDIR=/shared/tmp\n", encoding="utf-8")
-    first = _prepare_evaluation_runtime(tmp_path / "eval-1", base_env)
-    second = _prepare_evaluation_runtime(tmp_path / "eval-2", base_env)
+    first, first_env = _prepare_evaluation_runtime(tmp_path / "eval-1", base_env)
+    second, second_env = _prepare_evaluation_runtime(tmp_path / "eval-2", base_env)
 
     first_text = first.read_text(encoding="utf-8")
     second_text = second.read_text(encoding="utf-8")
+    assert first_env["TMPDIR"] != second_env["TMPDIR"]
     assert "ASCEND_OPP_PATH=/opt/opp" in first_text
     assert "TMPDIR=/shared/tmp" not in first_text
     assert "TMPDIR=" in first_text
@@ -640,7 +643,7 @@ def test_evaluation_runtime_isolated_from_base_runtime(tmp_path: Path) -> None:
 
 
 def test_kernelbench_repair_prompt_uses_injected_text_not_evidence_paths() -> None:
-    path = SRC_DIR / "prompts" / "repair_operator_fixer_kernelbench_ascendc.md"
+    path = WORKFLOW_DIR / "prompts" / "repair_operator_fixer_kernelbench_ascendc.md"
     prompt = path.read_text(encoding="utf-8")
 
     assert "{operator_definition_text}" in prompt

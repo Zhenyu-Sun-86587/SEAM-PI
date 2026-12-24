@@ -1,4 +1,4 @@
-from core.validator_engine import ValidationResult, ValidatorEngine
+from workflow.validator_engine import ValidationResult, ValidatorEngine
 
 
 def test_validator_engine_normalizes_dict_results() -> None:

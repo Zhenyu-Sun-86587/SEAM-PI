@@ -4,11 +4,13 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./dist/plugin.js",
-    "./engine": "./dist/engine.js"
+    ".": "./dist/workflow/plugin.js",
+    "./engine": "./dist/workflow/engine.js"
   },
   "scripts": {
     "build": "tsc && node scripts/build-compiled-runtime.mjs",
+    "build:autonomous": "tsc -p tsconfig.autonomous.json",
+    "build:workflow": "tsc -p tsconfig.workflow.json && node scripts/build-compiled-runtime.mjs",
     "pretest": "npm run build",
     "audit": "tsx scripts/audit-workflows.ts",
     "compile:workflow": "tsx scripts/compile-workflow.ts",

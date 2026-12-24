@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { runProcess, runShell } from '../src/process.js'
+import { runProcess, runShell } from '../src/shared/process.js'
 
 test('sidecar preserves split UTF-8, stdin JSON and stderr separation', async () => {
   const output = await runProcess(process.execPath, ['-e', `process.stdin.resume();process.stdin.on('end',()=>{const bytes=Buffer.from('算子');process.stdout.write(bytes.subarray(0,1));setTimeout(()=>{process.stderr.write('diagnostic');process.stdout.write(bytes.subarray(1))},10)})`], { cwd: process.cwd(), input: {}, signal: new AbortController().signal })

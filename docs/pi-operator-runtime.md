@@ -1,19 +1,32 @@
-# SEAM 算子工作流：YAML 构建与 Pi 执行
+# SEAM 算子运行机制
 
-SEAM 控制阶段转移，Pi 管理模型、工具和角色会话，Python 负责算子打包、校验和评测。工作流入口和独立单会话入口共用 [Pi SDK](../plugins/pi-seam/package.json)，均不依赖仓库外的 Pi 源码。
+工作流和自主版分别调度 Pi，统一用 [eval](../src/eval/) 评测。修改一边的生成或修复策略，无需修改另一边。两种策略均可单独构建，评测器可以脱离 Pi 运行。
 
 ![Pi 算子依赖和 KernelBench 阶段转移](pi-operator-flow.svg)
 
-## 哪些引用必须一起改
+## 两种策略如何共用评测
 
-[算子工作流](../src/workflows/npu_kernelbench_custom_op.yaml) 是阶段和分支的来源。改名、移动或删除资源时，按下表核对消费方，重新构建并运行[无硬件检查](../README.md#不使用-npu-的开发检查)。
+| 策略 | 如何提交候选 | 如何处理结果 |
+| --- | --- | --- |
+| [工作流](../src/workflow/) | [Node worker](../plugins/pi-seam/src/workflow/) 按 YAML 调度。Python 桥接层检查打包和 API 合规性，冻结只读候选后调用 `kernel_eval.evaluate()`。 | 保存 `feedback.json`、快照和诊断索引，把本轮得分与完整度传给修复循环。打包或预检失败时不沿用上轮成绩。 |
+| [自主版](../src/autonomous/) | [单会话入口](../plugins/pi-seam/src/autonomous/agent.ts) 迭代调试。启动器选择当前或历史最佳候选，通过编译检查后调用 `kernel_eval.py full`。 | 读取 `final-feedback.jsonl`，按证据诊断、分流和续跑。快速迭代、单用例重放、自测都只用于诊断。 |
+
+两边共用 [Pi 模型、工具和进程管理](../plugins/pi-seam/src/shared/)及[算子基础代码](../src/core/)。[评测器](../src/eval/kernel_eval.py) 只依赖 Python 标准库和 `src/eval` 内的模块，统一调用 `uv run npu-kernelbench eval`，返回 `kernelbench.feedback.v1`。`src/scripts/` 下的原启动和评测命令仍可转发到新入口。
+
+`metrics.workload_pass_rate` 按通过数除以实际记录数计算，无记录时为 0。`valid_evaluation` 表示有状态记录；`trace_complete` 要求预期条数大于 0 且实际条数与之相等。只有 `full` 的记录完整且全部为 `PASSED` 时，`operator_passed` 才为真。`smoke` 通过只会设置 `smoke_passed`。离线汇总也需要任务的 `workload.jsonl` 来确认完整性。
+
+`full` 默认总预算 2400 秒，外层等待另加 60 秒缓冲，单用例 900 秒，编译 600 秒。`SEAM_FULL_TIMEOUT`、`SEAM_WORKLOAD_TIMEOUT`、`SEAM_COMPILE_TIMEOUT` 可覆盖默认值。缺少 `config.json` 时，[任务配置](../src/eval/task_config.py) 默认启用参考性能测量、预热 0 次、执行 1 次、种子 200。已有配置优先。全量评测先取得工作区锁，再由[设备池](../src/eval/npu_pool.py)为 `auto` 选卡。
+
+## 修改工作流时要一起核对哪些引用
+
+[算子工作流](../src/workflow/npu_kernelbench_custom_op.yaml) 是阶段和分支的来源。改名、移动或删除资源时，按下表核对消费方，重新构建并运行[无硬件检查](../README.md#不使用-npu-的开发检查)。
 
 | 修改对象 | 同步核对 |
 | --- | --- |
-| 入口参数、角色名 | [operator.ts](../plugins/pi-seam/src/operator.ts) 提供 `context` 和角色工具策略；YAML 的 `agents`、`agent`、`input_mapping` 必须对应。独立单会话走 [agent.ts](../plugins/pi-seam/src/agent.ts)。 |
-| 顶层阶段 ID | 除 `transitions` 外，检查 `state.<id>` 及 [Python 桥接](../plugins/pi-seam/python/bridge.py) 直接读取的 P0 任务信息、P1 探测报告。P3 的 `input_mapping` 决定子流程可用的 `loop_vars`。 |
-| 循环阶段 ID、`output_as` | [编译器](../plugins/pi-seam/src/workflow-compiler.ts) 和 [运行库](../plugins/pi-seam/src/compiled-runtime.ts) 将输出写入 `loop_state`。检查 `condition`、`stop_conditions`、`params.producer` 和桥接代码中的 `operator_artifact_pack`、`operator_artifact_state`、`evaluate_operator`、`error_analysis`。 |
-| 内置操作、校验器 | [桥接注册表](../plugins/pi-seam/src/bridge.ts) 要与 Python 分派和 [validate_*.py](../src/validators/) 一致。模型阶段还要核对 [prompt_template](../src/prompts/) 和 [runtime_skills.include](../.skills/)。 |
+| 入口参数、角色名 | [operator.ts](../plugins/pi-seam/src/workflow/operator.ts) 提供 `context` 和角色工具策略；YAML 的 `agents`、`agent`、`input_mapping` 必须对应。 |
+| 顶层阶段 ID | 除 `transitions` 外，检查 `state.<id>` 及 [Python 桥接](../src/workflow/bridge.py) 直接读取的 P0 任务信息、P1 探测报告。P3 的 `input_mapping` 决定子流程可用的 `loop_vars`。 |
+| 循环阶段 ID、`output_as` | [编译器](../plugins/pi-seam/src/workflow/workflow-compiler.ts) 生成阶段调用，[运行库](../plugins/pi-seam/src/workflow/compiled-runtime.ts) 通过 [promoteLoopOutput](../plugins/pi-seam/src/workflow/evidence.ts) 写入 `loop_state`。核对 `condition`、`stop_conditions`、`params.producer` 及桥接层读取的阶段别名。 |
+| 内置操作、校验器 | [桥接注册表](../plugins/pi-seam/src/workflow/bridge.ts) 要与 Python 分派和 [validate_*.py](../src/workflow/validators/) 一致。模型阶段还要核对 [prompt_template](../src/workflow/prompts/) 和 [runtime_skills.include](../.skills/)。 |
 
 `npm --prefix plugins/pi-seam run audit` 检查阶段目标、角色、内置操作、校验器和循环打包来源。它不运行 Python。[桥接测试](../plugins/pi-seam/tests/bridge.test.ts) 实际加载模板、技能和校验器；[工作线程测试](../plugins/pi-seam/tests/native-workflow.test.ts) 用模拟结果走完环境修复和代码修复两条路径，检查输入映射是否解析出空值。
 
@@ -55,7 +68,7 @@ SEAM 控制阶段转移，Pi 管理模型、工具和角色会话，Python 负�
 
 未声明契约的旧阶段不自动获得完整业务验证。现有输入映射/条件求值保留，尚未实现跨阶段 schema 推断、引用可达性证明或任意表达式编译。未知定义字段、操作、validator 和不支持策略仍 fail closed。
 
-角色 prompt/skill 和 Python 实现继续来自仓库；包绑定仓库资源摘要以拒绝依赖漂移，并非完整自包含镜像。外部 SDK、provider、模型和硬件状态不在包锁定范围，需运行时检测。并发修改部署代码不受 workspace 锁保护，应采用只读部署及显式升级。
+[工作流包](../plugins/pi-seam/src/workflow/workflow-package.ts) 记录工作流、`shared`、`eval`、`core`、技能和 npm 依赖清单的摘要。修改这些依赖后需重新构建，单改 `autonomous` 目录不影响包。外部 SDK、provider、模型和硬件状态仍需运行时检测。并发修改部署代码不受 workspace 锁保护，应采用只读部署及显式升级。
 
 ## 状态与清理
 
@@ -65,6 +78,6 @@ SEAM 控制阶段转移，Pi 管理模型、工具和角色会话，Python 负�
 
 ## 验收与未覆盖范围
 
-测试使用真实 Node worker 和 Pi SDK，以模拟模型和本地流式接口覆盖角色隔离、工具调用、JSONL 恢复与取消。差分测试比较生成代码与原执行器的阶段顺序、循环、停滞、终态与状态。另测工作流包复用、内容损坏、依赖漂移、输入输出契约和 Python builtin。
+[评测一致性测试](../src/tests/test_kernel_eval.py) 用同一个模拟 KernelBench 分别运行 YAML 评测阶段的 Python 桥接和自主版 CLI，比较部分执行、数值错误、全部通过和零记录。Pi 测试使用真实 Node worker 和 Pi SDK，以模拟模型和本地流式接口覆盖角色隔离、工具调用、JSONL 恢复与取消。差分测试比较生成代码与原执行器的阶段顺序、循环、停滞、终态与状态。
 
 命令与部署配置见 [Pi 算子运行说明](../plugins/pi-seam/README.md)。上述测试不覆盖真实模型、设备编译、正确性和性能验收。

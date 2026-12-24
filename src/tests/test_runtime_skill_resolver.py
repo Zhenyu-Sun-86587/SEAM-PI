@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from core.runtime_skill_resolver import RuntimeSkillResolver, RuntimeSkillsConfig
+from workflow.runtime_skill_resolver import RuntimeSkillResolver, RuntimeSkillsConfig
 
 
 def write_skill(root: Path, name: str, markdown: str | None = None, data: dict[str, Any] | None = None) -> Path:

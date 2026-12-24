@@ -1,9 +1,9 @@
 # CANN Error Codes, plog Analysis & mssanitizer Reference (T0)
 
 > Diagnostic CLI shortcuts:
-> `python3 src/scripts/fast_iter.py run --task <ws> --workloads <uuid> --device <card> --isolate`
-> `python3 src/scripts/run_sanitizer.py --task <ws> --uuid <uuid> --tool memcheck|synccheck|racecheck|initcheck --device <card>`
-> `python3 src/scripts/diagnose_agent.py --task <ws> --device <card> --probe --no-notes`
+> `python3 src/autonomous/fast_iter.py run --task <ws> --workloads <uuid> --device <card> --isolate`
+> `python3 src/autonomous/run_sanitizer.py --task <ws> --uuid <uuid> --tool memcheck|synccheck|racecheck|initcheck --device <card>`
+> `python3 src/autonomous/diagnose_agent.py --task <ws> --device <card> --probe --no-notes`
 
 ## Core Ascend Error Code Lookup
 

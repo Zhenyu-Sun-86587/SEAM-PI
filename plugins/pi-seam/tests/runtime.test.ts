@@ -4,10 +4,10 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
-import { createFauxCore, fauxAssistantMessage, getCurrentTools } from '@earendil-works/pi-ai'
-import { createPiAgent } from '../src/pi-agent.js'
-import { PiRuntime } from '../src/pi-runtime.js'
-import type { Execution } from '../src/types.js'
+import { createFauxCore, fauxAssistantMessage, fauxToolCall, getCurrentTools } from '@earendil-works/pi-ai'
+import { createPiAgent } from '../src/shared/pi-agent.js'
+import { PiRuntime } from '../src/workflow/pi-runtime.js'
+import type { Execution } from '../src/workflow/types.js'
 
 async function fixture(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), 'seam-runtime-'))
@@ -100,12 +100,18 @@ test('Pi writes inside the workspace but rejects parent and symlink writes', asy
   }
 })
 
-test('local bash can write a workspace under /tmp but cannot modify its host sibling', async t => {
+test('local workflow bash can write a workspace under /tmp but cannot modify its host sibling', async t => {
   if (spawnSync('bwrap', ['--version']).error) return t.skip('bubblewrap not installed')
-  const { dir, workspace, model } = await fixture(t)
+  const { dir, workspace, options, faux, execution } = await fixture(t)
   await writeFile(join(dir, 'outside'), 'original')
-  const tool = createPiAgent(model, workspace, ['bash']).state.tools[0]!
-  const result = await tool.execute('bash', { command: 'printf ok > inside; printf bad > ../outside' })
+  const runtime = new PiRuntime({ ...options, roleTools: { role: ['bash'] } })
+  t.after(() => runtime.dispose())
+  faux.setResponses([
+    fauxAssistantMessage(fauxToolCall('bash', { command: 'printf ok > inside; printf bad > ../outside' }), { stopReason: 'toolUse' }),
+    fauxAssistantMessage('{}'),
+  ])
+  const result = await runtime.execute(execution)
+  assert.equal(result.status, 'success', JSON.stringify(result))
   assert.equal(await readFile(join(workspace, 'inside'), 'utf8'), 'ok', JSON.stringify(result))
   assert.equal(await readFile(join(dir, 'outside'), 'utf8'), 'original')
 })

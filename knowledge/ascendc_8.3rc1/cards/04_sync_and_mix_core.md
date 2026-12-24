@@ -34,7 +34,7 @@
   - `CrossCoreSetFlag` and `CrossCoreWaitFlag` between AIC and AIV must match **1:1** (or exact ratio per `GetSubBlockIdx()` on 1:2 AIC:AIV) on **every single tile including the final tail tile**.
   - Verify that loop counts (`numTiles`, `kTiles`, empty-group skips) are computed identically on both AIC and AIV sides; if one side `continue`s on an empty tile while the other waits on a flag, the kernel deadlocks with `507014` (`fault kernel_name=*_mix_aic`).
 - When debugging any suspected sync deadlock, run:
-  `python3 src/scripts/run_sanitizer.py --task <workspace> --uuid <tiny_or_fail_uuid> --tool synccheck --device <card>`
+  `python3 src/autonomous/run_sanitizer.py --task <workspace> --uuid <tiny_or_fail_uuid> --tool synccheck --device <card>`
 
 ## Multi-Stage Host Launch & Stream Sync Rules
 

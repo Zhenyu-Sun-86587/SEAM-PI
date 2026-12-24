@@ -1,21 +1,22 @@
 # SEAM · Pi 算子版
 
-SEAM 从 KernelBench 任务的参考实现和工作负载生成 Ascend C 算子，调用评测器检查结果，并根据失败证据修复代码。SEAM 按 [工作流](src/workflows/npu_kernelbench_custom_op.yaml) 调度各阶段，Pi 负责模型调用、工具和角色会话。
+SEAM 从 KernelBench 任务的参考实现和工作负载生成 Ascend C 算子。可以让 [Workflow](src/workflow/npu_kernelbench_custom_op.yaml) 按阶段调度多个角色，也可以让[自主 Agent](src/autonomous/) 在一个 Pi 会话中迭代。两种策略独立运行，共用 Pi 和[同一套评测](src/eval/)。
 
 ## 运行算子
 
-在 Linux 上准备 Python 3.10+、Node.js 22.19+、npm 和 bubblewrap。真实评测还需要 Ascend NPU、CANN、与设备匹配的 PyTorch 和 `torch_npu`，以及独立的 NPU KernelBench 环境。
+在 Linux 上准备 Python 3.10+ 和 `uv`。真实评测需要 Ascend NPU、CANN、与设备匹配的 PyTorch 和 `torch_npu`，以及独立的 NPU KernelBench 环境。运行 Pi 还需要 Node.js 22.19+ 和 npm，工作流的本地 Bash 工具另需 bubblewrap。
 
-在仓库根目录打开 [Pi 算子运行说明](plugins/pi-seam/README.md)，按示例构建运行时，配置模型并指定任务目录。每个任务需要 `definition.json` 和 `workload.jsonl`。
+按 [Pi 算子运行说明](plugins/pi-seam/README.md) 选择构建和启动命令。每个任务需要 `definition.json` 和 `workload.jsonl`。已有 `solution.json` 时，可以直接评测，无需安装 Pi 或配置模型。
 
 | 任务 | 入口 |
 | --- | --- |
-| 按工作流生成、评测和修复单个算子 | [run_operator.sh](src/scripts/run_operator.sh) |
-| 按 KernelBench 难度批量运行工作流 | [run_operator_levels.sh](src/scripts/run_operator_levels.sh) |
-| 在一个 Pi 会话中迭代，支持续跑和单独评测 | [run_operator_agent.sh](src/scripts/run_operator_agent.sh) |
-| 在多张 NPU 上调度单会话任务 | [schedule_operator_runs.py](src/scripts/schedule_operator_runs.py) |
+| 按工作流生成、评测和修复单个算子 | [run_operator.sh](src/workflow/run_operator.sh) |
+| 按 KernelBench 难度批量运行工作流 | [run_operator_levels.sh](src/workflow/run_operator_levels.sh) |
+| 在一个 Pi 会话中迭代，支持续跑 | [run_operator_agent.sh](src/autonomous/run_operator_agent.sh) |
+| 在多张 NPU 上调度单会话任务 | [schedule_operator_runs.py](src/autonomous/schedule_operator_runs.py) |
+| 独立评测已打包的候选 | [kernel_eval.py](src/eval/kernel_eval.py) |
 
-工作流结束不代表算子通过。请检查 KernelBench 的逐条评测结果；[候选打包规则](docs/operator-solution-packaging.md) 说明如何核对实际评测的源码版本。[运行机制](docs/pi-operator-runtime.md) 说明如何查看阶段状态、证据和会话。
+验收看 `full` 生成的 `feedback.json` 中的 `metrics.operator_passed`。例如，10 条用例只执行了 4 条且全部通过，已执行用例通过率是 100%，但算子未通过。详见[评测规则与执行图](docs/pi-operator-runtime.md)和[工作流候选打包规则](docs/operator-solution-packaging.md)。
 
 ## 不使用 NPU 的开发检查
 

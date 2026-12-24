@@ -9,7 +9,7 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
-test('built Pi CLIs speak OpenAI streaming, execute a tool and restrict diagnostics', async t => {
+test('built autonomous Pi CLI streams tool calls, uses host bash and restricts diagnostics', async t => {
   const cwd = await mkdtemp(join(tmpdir(), 'seam-cli-'))
   t.after(() => rm(cwd, { recursive: true, force: true }))
   await writeFile(join(cwd, 'prompt'), 'Inspect input')
@@ -23,9 +23,12 @@ test('built Pi CLIs speak OpenAI streaming, execute a tool and restrict diagnost
     let body = ''
     for await (const chunk of req) body += chunk
     requests.push(JSON.parse(body))
-    const call = requests.length === 1
+    const call = [
+      { name: 'read', arguments: '{"path":"input"}' },
+      { name: 'bash', arguments: JSON.stringify({ command: 'printf %s "$TMPDIR"' }) },
+    ][requests.length - 1]
     const delta = call
-      ? { tool_calls: [{ index: 0, id: 'read_1', type: 'function', function: { name: 'read', arguments: '{"path":"input"}' } }] }
+      ? { tool_calls: [{ index: 0, id: `call_${requests.length}`, type: 'function', function: call }] }
       : { content: '{"ok":true}' }
     res.writeHead(200, { 'Content-Type': 'text/event-stream' })
     for (const choice of [{ index: 0, delta: { role: 'assistant', ...delta }, finish_reason: null },
@@ -39,10 +42,10 @@ test('built Pi CLIs speak OpenAI streaming, execute a tool and restrict diagnost
   t.after(() => { server.close() })
   const address = server.address()
   assert.ok(address && typeof address === 'object')
-  const entry = fileURLToPath(new URL('../dist/agent.js', import.meta.url))
+  const entry = fileURLToPath(new URL('../dist/autonomous/agent.js', import.meta.url))
   const run = (mode: string, key = 'local-test') => promisify(execFile)(process.execPath, [entry, mode, 'prompt'], {
     cwd, timeout: 15000, env: {
-      ...process.env, SEAM_BASE_URL: `http://127.0.0.1:${address.port}/v1`, SEAM_PROVIDER: 'local', SEAM_MODEL: 'fixture',
+      ...process.env, TMPDIR: cwd, SEAM_BASE_URL: `http://127.0.0.1:${address.port}/v1`, SEAM_PROVIDER: 'local', SEAM_MODEL: 'fixture',
       SEAM_API_KEY_ENV: 'FIXTURE_KEY', FIXTURE_KEY: key, NO_PROXY: '127.0.0.1', no_proxy: '127.0.0.1',
     },
   })
@@ -55,7 +58,8 @@ test('built Pi CLIs speak OpenAI streaming, execute a tool and restrict diagnost
       ? ['read', 'find', 'grep', 'write', 'edit', 'bash', 'subagent'] : ['read', 'find', 'grep'])
   }
   assert.match(JSON.stringify(requests[1]!.messages.at(-1)), /real tool result/)
+  assert.ok(JSON.stringify(requests[2]!.messages.at(-1)).includes(cwd))
   assert.equal((await readdir(join(cwd, 'sessions'))).length, 1)
   await assert.rejects(run('triage', ''), { code: 1, stdout: '', stderr: /Missing API key in FIXTURE_KEY/ })
-  assert.equal(requests.length, 4)
+  assert.equal(requests.length, 5)
 })

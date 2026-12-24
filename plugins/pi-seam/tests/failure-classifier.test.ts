@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert'
-import { classifyFailure } from '../src/failure-classifier.js'
+import { classifyFailure } from '../src/workflow/failure-classifier.js'
 
 test('classifies device health when only first workload ran', () => {
   const evaluation = {

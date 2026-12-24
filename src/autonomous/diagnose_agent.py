@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""Diagnostic Subagent CLI: autonomously investigate a failure without editing operator sources.
+
+Callable both mid-iteration by the main agent and automatically after a failed full eval.
+Uses the same provider/model/base_url/api_key as the main agent.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from autonomous.pi_readonly_agent import add_model_arguments, run_readonly_agent  # noqa: E402
+from eval.npu_pool import run_with_pg_timeout  # noqa: E402
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parent.parent
+ALLOWED_STAGES = {
+    "build",
+    "input_gen",
+    "reference",
+    "candidate_runtime",
+    "candidate_shape",
+    "candidate_numerical",
+    "environment",
+    "process",
+}
+
+
+def _read_json(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return data if isinstance(data, dict) else {}
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def _snapshot_protected(task: Path) -> dict[Path, bytes]:
+    """Snapshot protected workspace files so accidental edits by the diagnostic subagent can be reverted."""
+    snap: dict[Path, bytes] = {}
+    for name in ("solution.json", "main.py", "definition.json", "workload.jsonl"):
+        p = task / name
+        if p.is_file():
+            snap[p] = p.read_bytes()
+    for sub in ("op_host", "op_kernel"):
+        d = task / sub
+        if d.is_dir():
+            for p in d.rglob("*"):
+                if p.is_file():
+                    snap[p] = p.read_bytes()
+    return snap
+
+
+def _enforce_readonly(task: Path, snap: dict[Path, bytes]) -> list[str]:
+    reverted: list[str] = []
+    for path, content in snap.items():
+        if not path.is_file() or path.read_bytes() != content:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+            reverted.append(str(path.relative_to(task)))
+    # Also remove any stray files newly created inside op_host/ or op_kernel/ by the diagnostic subagent
+    for sub in ("op_host", "op_kernel"):
+        d = task / sub
+        if d.is_dir():
+            for p in list(d.rglob("*")):
+                if p.is_file() and p not in snap:
+                    try:
+                        p.unlink()
+                        reverted.append(f"removed:{p.relative_to(task)}")
+                    except OSError:
+                        pass
+    return reverted
+
+
+def _deterministic_diagnosis(evidence: dict) -> dict:
+    klass = str(evidence.get("class") or "E6_process")
+    stage_map = {
+        "E0_build": "build",
+        "E1_runtime": "candidate_runtime",
+        "E2_shape": "candidate_shape",
+        "E3_numerical": "candidate_numerical",
+        "E4_environment": "environment",
+        "E5_reference": "reference",
+        "E6_process": "process",
+    }
+    first = evidence.get("first_failure") or {}
+    raw_stage = str(first.get("stage") or "")
+    # Never let an isolated probe's input_gen/reference stage override confirmed candidate build/shape/numerical classes
+    if raw_stage in ("input_gen", "reference") and klass not in ("E0_build", "E2_shape", "E3_numerical"):
+        fault_stage = raw_stage
+    else:
+        fault_stage = stage_map.get(klass, "process")
+
+    confirmed: list[str] = []
+    if first.get("uuid"):
+        confirmed.append(f"first_failure uuid={first['uuid']} status={first.get('status')} stage={raw_stage or fault_stage}")
+    build_err = evidence.get("build_error") or {}
+    if build_err.get("file"):
+        confirmed.append(f"build error at {build_err['file']}:{build_err.get('line')}: {build_err.get('message', '')[:160]}")
+    rt = evidence.get("runtime_info") or {}
+    if rt.get("fault_kernel"):
+        confirmed.append(
+            f"fault_kernel={rt['fault_kernel']} (candidate={rt.get('is_candidate_kernel')}, "
+            f"codes={rt.get('ascend_codes')}, hw_units={rt.get('hw_units')})"
+        )
+    if rt.get("exception_reasons"):
+        confirmed.append(f"plog exception_reasons: {', '.join(rt['exception_reasons'])}")
+    san = evidence.get("sanitizer") or {}
+    if san.get("available") and san.get("error_count"):
+        confirmed.append(
+            f"mssanitizer ({san.get('tool')}): {san.get('error_count')} error(s), "
+            f"spaces={san.get('mem_spaces')}, locs={san.get('file_lines')}, first={san.get('first_error', '')[:120]}"
+        )
+    tiny_bi = evidence.get("tiny_bisection") or {}
+    if tiny_bi.get("tiny_status"):
+        confirmed.append(f"tiny bisection ({tiny_bi.get('tiny_uuid')}): {tiny_bi['tiny_status']} ({tiny_bi.get('interpretation')})")
+    for pattern in (evidence.get("pass_vs_fail_diff") or {}).get("patterns") or []:
+        confirmed.append(f"pass_vs_fail: {pattern}")
+
+    next_exp = str(evidence.get("next_discriminating_experiment") or "")
+    next_act = str(evidence.get("next_single_check") or next_exp or "inspect analysis/failure-card.md")
+    if san.get("file_lines"):
+        next_act = f"inspect mssanitizer location {san['file_lines'][0]}: {san.get('first_error', '')[:160]}"
+    return {
+        "fault_stage": fault_stage,
+        "root_cause": str(san.get("first_error") or evidence.get("reason") or "insufficient evidence"),
+        "confirmed_evidence": confirmed[:8],
+        "known": list(evidence.get("known") or []),
+        "unknown": list(evidence.get("unknown") or []),
+        "rejected_hypotheses": list(evidence.get("rejected") or []),
+        "next_discriminating_experiment": next_exp,
+        "single_next_action": next_act,
+        "confidence": "medium" if confirmed else "low",
+        "agent_used": False,
+    }
+
+
+def _render_markdown(diag: dict, task_name: str) -> str:
+    lines = [
+        f"# Diagnostic Report ({task_name})",
+        "",
+        f"- fault_stage: `{diag.get('fault_stage')}`",
+        f"- confidence: `{diag.get('confidence', 'medium')}`",
+        f"- agent_used: `{diag.get('agent_used', False)}`",
+        f"- root_cause: {diag.get('root_cause', '')}",
+        f"- single_next_action: {diag.get('single_next_action', '')}",
+        f"- next_discriminating_experiment: {diag.get('next_discriminating_experiment', '')}",
+        "",
+        "## Confirmed Evidence",
+        "",
+    ]
+    lines += [f"- {item}" for item in (diag.get("confirmed_evidence") or ["(none)"])]
+    lines += ["", "## Known / Unknown / Rejected", ""]
+    lines += [f"- known: {item}" for item in (diag.get("known") or [])]
+    lines += [f"- unknown: {item}" for item in (diag.get("unknown") or [])]
+    lines += [f"- rejected: {item}" for item in (diag.get("rejected_hypotheses") or [])]
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _write_plan_compat(out_dir: Path, diag: dict) -> None:
+    """Also write analysis/plan.json for backward compatibility with existing callers."""
+    stage = str(diag.get("fault_stage") or "process")
+    priority_map = {
+        "build": "build",
+        "candidate_shape": "shape",
+        "candidate_runtime": "runtime",
+        "candidate_numerical": "numerical",
+        "environment": "environment",
+        "input_gen": "environment",
+        "reference": "environment",
+    }
+    plan = {
+        "root_cause_hypotheses": [diag.get("root_cause", "")] if diag.get("root_cause") else [],
+        "missing_evidence": list(diag.get("unknown") or [])[:3],
+        "next_experiments": [{
+            "name": "discriminating experiment",
+            "command": "",
+            "expected": diag.get("next_discriminating_experiment", ""),
+        }] if diag.get("next_discriminating_experiment") else [],
+        "priority": priority_map.get(stage, "runtime"),
+        "next_single_change": diag.get("single_next_action", ""),
+        "known": list(diag.get("known") or []),
+        "unknown": list(diag.get("unknown") or []),
+        "rejected": list(diag.get("rejected_hypotheses") or []),
+        "next_discriminating_experiment": diag.get("next_discriminating_experiment", ""),
+        "fault_stage": stage,
+        "agent_used": bool(diag.get("agent_used")),
+    }
+    (out_dir / "plan.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _run_pi_diagnostic(
+    task: Path,
+    out_dir: Path,
+    args: argparse.Namespace,
+    fallback_stage: str = "process",
+) -> dict | None:
+    cards_dir = REPO_ROOT / "knowledge" / "ascendc_8.3rc1" / "cards"
+    prompt = f"""You are a Diagnostic Subagent (read-only on operator sources) for an Ascend C KernelBench task.
+Diagnose the root cause of the current failure with concrete evidence using only read, find and grep.
+
+Workspace: {task}
+NPU device: {args.device}
+Time budget: {args.timeout} seconds (be fast and focused!)
+
+Start by reading these lab-sheet artifacts:
+- {out_dir / 'failure-card.md'}
+- {out_dir / 'evidence.json'}
+- {out_dir / 'sanitizer.json'} (if exists — contains mssanitizer memcheck/synccheck findings)
+- {task / 'task_card' / 'reference.py'} (if exists — clean unfolded PyTorch reference spec)
+- {task / 'task_card' / 'boundary_profile.json'} (if exists)
+- {task / 'task_card' / 'kb_context.md'} (if exists — preloaded CANN 8.3.RC1 cards & official operator examples)
+- {task / 'task_card' / 'reference_audit.md'} (if exists)
+- {task / 'fast_eval' / 'plog'} (isolated CANN hardware error logs, if present)
+
+Troubleshooting reference cards (read only the relevant card if needed):
+- Runtime/timeout/deadlock: {cards_dir / '04_sync_and_mix_core.md'} and {cards_dir / '06_error_codes_and_sanitizer.md'}
+- Numerics/tail/layout/NaN: {cards_dir / '02_datacopy_tail_alignment.md'} and {cards_dir / '07_general_coding_patterns.md'}
+- Matmul/HF32/Split-K: {cards_dir / '05_matmul_hf32_fp32_splitk.md'}
+
+Rules (STRICT):
+1. Compare the operator sources and logs with the recorded probes, sanitizer results and KB hints. Recommend any missing experiment instead of claiming it ran.
+2. Separate KNOWN facts, UNKNOWN hypotheses, and REJECTED hypotheses. Do not guess without evidence.
+3. Return only one JSON object matching this schema. The caller saves the report.
+{{
+  "fault_stage": "build|input_gen|reference|candidate_runtime|candidate_shape|candidate_numerical|environment|process",
+  "root_cause": "concise root cause with exact file/line/symbol or stage evidence",
+  "confirmed_evidence": ["fact 1", "fact 2"],
+  "known": ["..."],
+  "unknown": ["..."],
+  "rejected_hypotheses": ["..."],
+  "next_discriminating_experiment": "one experiment that separates remaining unknowns",
+  "single_next_action": "the single concrete fix or verification step for the main agent",
+  "confidence": "high|medium|low"
+}}
+"""
+    parsed = run_readonly_agent("diagnose", task, prompt, args, out_dir / "diagnose_agent.log")
+    if parsed and isinstance(parsed.get("root_cause"), str) and parsed["root_cause"].strip():
+        for field in ("confirmed_evidence", "known", "unknown", "rejected_hypotheses"):
+            if not isinstance(parsed.get(field, []), list):
+                return None
+        stage_alias = {
+            "E0_build": "build",
+            "E1_runtime": "candidate_runtime",
+            "E2_shape": "candidate_shape",
+            "E3_numerical": "candidate_numerical",
+            "E4_environment": "environment",
+            "E5_reference": "reference",
+            "E6_process": "process",
+        }
+        st = str(parsed.get("fault_stage") or "")
+        st = stage_alias.get(st, st)
+        if st not in ALLOWED_STAGES:
+            st = fallback_stage if fallback_stage in ALLOWED_STAGES else "process"
+        parsed["fault_stage"] = st
+        parsed["agent_used"] = True
+        return parsed
+    return None
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--task", required=True)
+    parser.add_argument("--output", default="")
+    parser.add_argument("--uuid", default="")
+    parser.add_argument("--device", default="0", help="NPU device id or 'auto' for dynamic pool")
+    parser.add_argument("--probe", action="store_true", help="run isolated probe + tiny bisection in explain_failure")
+    parser.add_argument("--no-sanitize", action="store_true", help="disable conditional mssanitizer on E1_runtime failures")
+    parser.add_argument("--no-notes", action="store_true", help="do not append failure-card to notes.md")
+    parser.add_argument("--no-agent", action="store_true", help="use the deterministic report only")
+    parser.add_argument("--timeout", type=int, default=240)
+    add_model_arguments(parser)
+    args = parser.parse_args()
+
+    task = Path(args.task).expanduser().resolve()
+    out_dir = Path(args.output).expanduser().resolve() if args.output else task / "analysis"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Clear stale lab-sheet artifacts before generating fresh diagnosis
+    for stale_name in ("evidence.json", "sanitizer.json", "diagnosis.json"):
+        (out_dir / stale_name).unlink(missing_ok=True)
+
+    # 1. Generate deterministic lab sheet first via explain_failure.py
+    explain_cmd = [
+        sys.executable, str(HERE / "explain_failure.py"),
+        "--task", str(task),
+        "--output", str(out_dir),
+        "--device", str(args.device),
+    ]
+    if args.uuid:
+        explain_cmd += ["--uuid", args.uuid]
+    if args.probe:
+        explain_cmd.append("--probe")
+        if not args.no_sanitize:
+            explain_cmd.append("--sanitize")
+    if args.no_notes:
+        explain_cmd.append("--no-notes")
+    explain_timeout = max(180, int(args.timeout) + (420 if args.probe else 60))
+    run_with_pg_timeout(explain_cmd, cwd=task, timeout=explain_timeout, capture_output=True)
+
+    evidence = _read_json(out_dir / "evidence.json")
+    fallback_diag = _deterministic_diagnosis(evidence)
+
+    # 2. Run autonomous read-only diagnostic subagent (same model as main agent)
+    diag = None
+    reverted: list[str] = []
+    if not args.no_agent:
+        snap = _snapshot_protected(task)
+        diag = _run_pi_diagnostic(
+            task=task,
+            out_dir=out_dir,
+            args=args,
+            fallback_stage=str(fallback_diag.get("fault_stage") or "process"),
+        )
+        reverted = _enforce_readonly(task, snap)
+
+    if diag is None:
+        diag = fallback_diag
+    if reverted:
+        diag["readonly_guard_reverted"] = reverted
+
+    (out_dir / "diagnosis.json").write_text(json.dumps(diag, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    task_name = str((evidence.get("evidence") or {}).get("task") or task.parent.name)
+    (out_dir / "diagnosis.md").write_text(_render_markdown(diag, task_name), encoding="utf-8")
+    _write_plan_compat(out_dir, diag)
+    print(json.dumps({
+        "fault_stage": diag.get("fault_stage"),
+        "root_cause": diag.get("root_cause"),
+        "single_next_action": diag.get("single_next_action"),
+        "agent_used": diag.get("agent_used", False),
+        "diagnosis_json": str(out_dir / "diagnosis.json"),
+        "diagnosis_md": str(out_dir / "diagnosis.md"),
+    }, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

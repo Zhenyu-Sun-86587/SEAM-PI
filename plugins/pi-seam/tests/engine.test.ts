@@ -4,11 +4,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { parse } from 'yaml'
-import { WorkflowEngine, checkWorkflow, type EngineOptions } from '../src/engine.js'
-import { RunStore } from '../src/store.js'
-import { shellPhase } from '../src/shell.js'
-import { checkOperatorWorkflow } from '../src/preflight.js'
-import type { Handler, Result, Runtime, Workflow } from '../src/types.js'
+import { WorkflowEngine, checkWorkflow, type EngineOptions } from '../src/workflow/engine.js'
+import { RunStore } from '../src/workflow/store.js'
+import { shellPhase } from '../src/workflow/shell.js'
+import { checkOperatorWorkflow } from '../src/workflow/preflight.js'
+import type { Handler, Result, Runtime, Workflow } from '../src/workflow/types.js'
 
 async function fixture(context: { after(fn: () => Promise<void>): void }, workflow: Workflow, execute: Handler, extra: Partial<EngineOptions> = {}) {
   const workspace = await mkdtemp(join(tmpdir(), 'seam-engine-'))
@@ -23,7 +23,7 @@ async function fixture(context: { after(fn: () => Promise<void>): void }, workfl
 const success = (output = {}): Result => ({ status: 'success', output })
 
 test('real operator YAML passes preflight; unsupported validators and policies fail before execution', async () => {
-  const workflow = parse(await readFile(new URL('../../../src/workflows/npu_kernelbench_custom_op.yaml', import.meta.url), 'utf8')) as Workflow
+  const workflow = parse(await readFile(new URL('../../../src/workflow/npu_kernelbench_custom_op.yaml', import.meta.url), 'utf8')) as Workflow
   assert.doesNotThrow(() => checkOperatorWorkflow(workflow))
   const invalid = structuredClone(workflow)
   invalid.phases[0]!.validator = 'unknown'
@@ -40,7 +40,7 @@ test('real operator YAML passes preflight; unsupported validators and policies f
 })
 
 test('real operator workflow carries validated task defaults through runtime, loop and report', async context => {
-  const workflow = parse(await readFile(new URL('../../../src/workflows/npu_kernelbench_custom_op.yaml', import.meta.url), 'utf8')) as Workflow
+  const workflow = parse(await readFile(new URL('../../../src/workflow/npu_kernelbench_custom_op.yaml', import.meta.url), 'utf8')) as Workflow
   const workspace = await mkdtemp(join(tmpdir(), 'seam-operator-workflow-'))
   context.after(() => rm(workspace, { recursive: true, force: true }))
   const observed: Record<string, unknown>[] = []

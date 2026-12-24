@@ -234,7 +234,7 @@ They share the same workspace and checkpoint, not separate solutions.
 
 ## 7. Current triage prototype
 
-`src/scripts/triage_agent.py` reads run/final/local/log/notes and writes:
+`src/autonomous/triage_agent.py` reads run/final/local/log/notes and writes:
 
 ```
 workspace/triage.json

@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from core.prompt_loader import PromptLoader
+from workflow.prompt_loader import PromptLoader
 
 
 def test_render_preserves_literal_json_and_reports_missing_input(tmp_path: Path) -> None:

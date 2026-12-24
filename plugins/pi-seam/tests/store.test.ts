@@ -3,8 +3,8 @@ import { test } from 'node:test'
 import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { RunStore } from '../src/store.js'
-import type { RunSnapshot } from '../src/types.js'
+import { RunStore } from '../src/workflow/store.js'
+import type { RunSnapshot } from '../src/workflow/types.js'
 
 test('store locks runs, versions evidence and rejects re-execution', async context => {
   const root = await mkdtemp(join(tmpdir(), 'seam-store-'))

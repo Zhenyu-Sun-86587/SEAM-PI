@@ -2,10 +2,10 @@ import { readFile, readdir } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parse } from 'yaml'
-import { checkOperatorWorkflow } from '../src/preflight.js'
-import type { Workflow } from '../src/types.js'
+import { checkOperatorWorkflow } from '../src/workflow/preflight.js'
+import type { Workflow } from '../src/workflow/types.js'
 
-const directory = fileURLToPath(new URL('../../../src/workflows/', import.meta.url))
+const directory = fileURLToPath(new URL('../../../src/workflow/', import.meta.url))
 const files = process.argv.slice(2)
 const targets = files.length ? files.map(file => resolve(file)) : (await readdir(directory)).filter(file => /\.ya?ml$/.test(file)).sort().map(file => resolve(directory, file))
 let failures = 0

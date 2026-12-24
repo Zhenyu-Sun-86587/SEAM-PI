@@ -17,15 +17,15 @@ dev = [
 where = ["."]
 include = [
     "core*",
-    "prompts",
+    "eval*",
+    "workflow*",
+    "autonomous*",
     "scripts*",
-    "validators*",
-    "workflows*",
 ]
 
 [tool.setuptools.package-data]
-prompts = ["*.md"]
-workflows = ["*.yaml"]
+workflow = ["*.yaml", "*.sh", "prompts/*.md"]
+autonomous = ["*.sh"]
 
 [tool.pytest.ini_options]
 addopts = "--strict-markers"

@@ -14,11 +14,14 @@ from textwrap import dedent
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SCRIPTS_DIR = REPO_ROOT / "src" / "scripts"
+SRC_DIR = REPO_ROOT / "src"
+AUTONOMOUS_DIR = SRC_DIR / "autonomous"
+EVAL_DIR = SRC_DIR / "eval"
+SCRIPTS_DIR = SRC_DIR / "scripts"
 
 
-def _load_script(name: str):
-    path = SCRIPTS_DIR / f"{name}.py"
+def _load_script(name: str, directory: Path = AUTONOMOUS_DIR):
+    path = directory / f"{name}.py"
     spec = importlib.util.spec_from_file_location(f"test_mod_{name}", path)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
@@ -36,7 +39,7 @@ def _pi_env(tmp_path: Path, behavior: str) -> dict[str, str]:
         f"#!{sys.executable}\n"
         "import json, os, sys\nfrom pathlib import Path\n"
         "entry, mode, filename = sys.argv[1:]\n"
-        f"assert entry == {str(REPO_ROOT / 'plugins/pi-seam/dist/agent.js')!r}\n"
+        f"assert entry == {str(REPO_ROOT / 'plugins/pi-seam/dist/autonomous/agent.js')!r}\n"
         "assert Path.cwd().name == 'workspace' and Path('definition.json').is_file()\n"
         "prompt = Path(filename).read_text()\n"
         "env = os.environ\n"
@@ -169,7 +172,7 @@ def test_fast_iter_build_failure_exits_nonzero_and_does_not_copy_stale_so(tmp_pa
 
 
 def test_kernel_eval_fault_kernel_attribution_not_environment():
-    ke = _load_script("kernel_eval")
+    ke = _load_script("kernel_eval", EVAL_DIR)
     from collections import Counter
 
     # Candidate fault kernel (e.g. mamba2fwd_0_mix_aic) with 507014 MUST be candidate, not environment
@@ -227,7 +230,7 @@ def test_review_solution_accumulates_coverage_and_static_warnings(tmp_path: Path
     )
 
     proc = subprocess.run(
-        [sys.executable, str(SCRIPTS_DIR / "review_solution.py"), "--task", str(task)],
+        [sys.executable, str(AUTONOMOUS_DIR / "review_solution.py"), "--task", str(task)],
         capture_output=True, text=True, check=False,
     )
     assert proc.returncode == 0
@@ -275,7 +278,7 @@ def test_explain_failure_pass_vs_fail_diff_and_candidate_kernel(tmp_path: Path):
     )
 
     proc = subprocess.run(
-        [sys.executable, str(SCRIPTS_DIR / "explain_failure.py"), "--task", str(task), "--no-notes"],
+        [sys.executable, str(AUTONOMOUS_DIR / "explain_failure.py"), "--task", str(task), "--no-notes"],
         capture_output=True, text=True, check=True,
     )
     ev = json.loads((task / "analysis" / "evidence.json").read_text(encoding="utf-8"))
@@ -297,7 +300,7 @@ def test_triage_agent_done_on_pass_and_timeout_branches(tmp_path: Path):
     (ws1 / "final-feedback.jsonl").write_text(
         json.dumps({"metrics": {"operator_passed": True, "passed_workloads": 10, "workload_pass_rate": 1.0}}) + "\n"
     )
-    subprocess.run([sys.executable, str(SCRIPTS_DIR / "triage_agent.py"), "--task", str(ws1)], check=True)
+    subprocess.run([sys.executable, str(AUTONOMOUS_DIR / "triage_agent.py"), "--task", str(ws1)], check=True)
     t1 = json.loads((ws1 / "triage.json").read_text())
     assert t1["decision"] == "done"
     assert t1["resume_recommended"] is False
@@ -320,7 +323,7 @@ def test_triage_agent_done_on_pass_and_timeout_branches(tmp_path: Path):
             },
         }) + "\n"
     )
-    subprocess.run([sys.executable, str(SCRIPTS_DIR / "triage_agent.py"), "--task", str(ws2)], check=True)
+    subprocess.run([sys.executable, str(AUTONOMOUS_DIR / "triage_agent.py"), "--task", str(ws2)], check=True)
     t2 = json.loads((ws2 / "triage.json").read_text())
     assert t2["decision"] == "resume"
     assert t2["resume_recommended"] is True
@@ -331,7 +334,7 @@ def test_triage_agent_done_on_pass_and_timeout_branches(tmp_path: Path):
     ws3 = out3 / "workspace"
     ws3.mkdir(parents=True)
     (out3 / "run.json").write_text(json.dumps({"agent_exit": 124, "agent_duration_s": 10800, "build_gate": 0, "full_exit": 2}))
-    subprocess.run([sys.executable, str(SCRIPTS_DIR / "triage_agent.py"), "--task", str(ws3)], check=True)
+    subprocess.run([sys.executable, str(AUTONOMOUS_DIR / "triage_agent.py"), "--task", str(ws3)], check=True)
     t3 = json.loads((ws3 / "triage.json").read_text())
     assert t3["decision"] == "stop"
     assert t3["resume_recommended"] is False
@@ -342,7 +345,7 @@ def test_triage_agent_done_on_pass_and_timeout_branches(tmp_path: Path):
     (ws4 / "task_card").mkdir(parents=True)
     (out4 / "run.json").write_text(json.dumps({"agent_exit": 0, "full_exit": 5}))
     (ws4 / "task_card" / "reference_audit.json").write_text(json.dumps({"overall_status": "all_failed"}))
-    subprocess.run([sys.executable, str(SCRIPTS_DIR / "triage_agent.py"), "--task", str(ws4)], check=True)
+    subprocess.run([sys.executable, str(AUTONOMOUS_DIR / "triage_agent.py"), "--task", str(ws4)], check=True)
     t4 = json.loads((ws4 / "triage.json").read_text())
     assert t4["decision"] == "stop"
 
@@ -359,7 +362,7 @@ def test_diagnose_agent_cli_no_agent_and_readonly_guard(tmp_path: Path):
     (out / "run.json").write_text(json.dumps({"task": "SampleOp", "agent_exit": 0, "build_gate": 1, "full_exit": 4}))
 
     proc = subprocess.run(
-        [sys.executable, str(SCRIPTS_DIR / "diagnose_agent.py"), "--task", str(ws), "--no-agent", "--no-notes"],
+        [sys.executable, str(AUTONOMOUS_DIR / "diagnose_agent.py"), "--task", str(ws), "--no-agent", "--no-notes"],
         capture_output=True, text=True, check=True,
     )
     diag = json.loads((ws / "analysis" / "diagnosis.json").read_text(encoding="utf-8"))
@@ -399,13 +402,13 @@ def test_operator_pi_modes_readonly_reports_and_triage_guard(tmp_path: Path):
     ''')
     env["TEST_KEY"] = env.pop("CHUANGZHI_KEY")
     subprocess.run([
-        "bash", str(SCRIPTS_DIR / "run_operator_agent.sh"), str(task), str(tmp_path),
+        "bash", str(AUTONOMOUS_DIR / "run_operator_agent.sh"), str(task), str(tmp_path),
         "--target-soc", "Ascend910B3", "--device", "auto", "--operator-output-dir", str(out),
         "--provider", "test-provider", "--model", "test-model",
         "--base-url", "https://example.invalid/v1", "--api-key-env", "TEST_KEY",
         "--bash-timeout-ms", "60000", "--bash-max-timeout-ms", "30000",
         "--skip-ref-audit", "--task-budget", "240", "--repair-rounds", "0",
-    ], env=env, check=True)
+    ], cwd=tmp_path, env=env, check=True)
     calls = [line.split(" ", 1) for line in (tmp_path / "pi-calls.log").read_text().splitlines()]
     assert [mode for mode, _ in calls] == ["operator", "diagnose", "triage"]
     assert all(not Path(filename).exists() for _, filename in calls[1:])
@@ -432,7 +435,7 @@ def test_pi_failure_uses_deterministic_reports_not_stderr_or_stale_files(tmp_pat
         print('{"decision":"resume"}', file=sys.stderr)
     ''')
     for mode, flag in [("diagnose", "--no-notes"), ("triage", "--use-agent")]:
-        subprocess.run([sys.executable, str(SCRIPTS_DIR / f"{mode}_agent.py"), "--task", str(ws), flag],
+        subprocess.run([sys.executable, str(AUTONOMOUS_DIR / f"{mode}_agent.py"), "--task", str(ws), flag],
                        env=env, check=True)
     assert len((tmp_path / "pi-calls.log").read_text().splitlines()) == 2
     assert not json.loads((ws / "analysis/diagnosis.json").read_text())["agent_used"]
@@ -493,7 +496,7 @@ def test_reference_audit_skips_gracefully_without_npu_kernelbench(tmp_path: Path
     _load_script("make_task_card").make_card(task, task / "task_card")
     proc = subprocess.run(
         [
-            sys.executable, str(SCRIPTS_DIR / "reference_audit.py"),
+            sys.executable, str(AUTONOMOUS_DIR / "reference_audit.py"),
             "--task", str(task), "--device", "0", "--limit", "2",
             "--kernelbench-root", str(tmp_path / "nonexistent_kb"),
         ],
@@ -506,7 +509,7 @@ def test_reference_audit_skips_gracefully_without_npu_kernelbench(tmp_path: Path
 
 
 def test_run_operator_agent_shell_syntax():
-    proc = subprocess.run(["bash", "-n", str(SCRIPTS_DIR / "run_operator_agent.sh")], capture_output=True, text=True)
+    proc = subprocess.run(["bash", "-n", str(AUTONOMOUS_DIR / "run_operator_agent.sh")], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
 
 
@@ -532,7 +535,7 @@ def test_run_operator_agent_resume_preserves_workspace_and_writes_run_json_befor
 
     proc = subprocess.run(
         [
-            "bash", str(SCRIPTS_DIR / "run_operator_agent.sh"),
+            "bash", str(AUTONOMOUS_DIR / "run_operator_agent.sh"),
             str(task_dir), str(kb_dir),
             "--target-soc", "Ascend910B3", "--device", "0",
             "--operator-output-dir", str(out_dir),
@@ -583,7 +586,7 @@ def test_run_operator_agent_early_stop_on_reference_audit_all_failed(tmp_path: P
 
     proc = subprocess.run(
         [
-            "bash", str(SCRIPTS_DIR / "run_operator_agent.sh"),
+            "bash", str(AUTONOMOUS_DIR / "run_operator_agent.sh"),
             str(task_dir), str(kb_dir),
             "--target-soc", "Ascend910B3", "--device", "0",
             "--operator-output-dir", str(out_dir),
@@ -741,7 +744,7 @@ def test_explain_failure_plog_parsing_and_sanitizer_tool_selection(tmp_path: Pat
 
     ef = _load_script("explain_failure")
     proc = subprocess.run(
-        [sys.executable, str(SCRIPTS_DIR / "explain_failure.py"), "--task", str(task), "--no-notes"],
+        [sys.executable, str(AUTONOMOUS_DIR / "explain_failure.py"), "--task", str(task), "--no-notes"],
         capture_output=True, text=True, check=True,
     )
     ev = json.loads((task / "analysis" / "evidence.json").read_text(encoding="utf-8"))
@@ -807,8 +810,8 @@ def test_explain_failure_promotes_ambiguous_env_to_candidate_runtime_on_probe(tm
 
 
 def test_build_and_query_ascendc_kb_headers_cards_and_extra_docs(tmp_path: Path):
-    build_mod = _load_script("build_ascendc_kb")
-    query_mod = _load_script("query_kb")
+    build_mod = _load_script("build_ascendc_kb", SCRIPTS_DIR)
+    query_mod = _load_script("query_kb", SCRIPTS_DIR)
 
     # Create mock CANN 8.3.RC1 toolkit layout (tools/tikcpp/tikcfw + include/tiling)
     cann_root = tmp_path / "cann"
@@ -905,7 +908,7 @@ def test_build_and_query_ascendc_kb_headers_cards_and_extra_docs(tmp_path: Path)
 
 
 def test_explain_failure_auto_attaches_kb_hints_for_build_and_runtime(tmp_path: Path, monkeypatch):
-    build_mod = _load_script("build_ascendc_kb")
+    build_mod = _load_script("build_ascendc_kb", SCRIPTS_DIR)
     inc = tmp_path / "inc"
     inc.mkdir()
     (inc / "dc.h").write_text(
@@ -934,7 +937,7 @@ def test_explain_failure_auto_attaches_kb_hints_for_build_and_runtime(tmp_path: 
     env = os.environ.copy()
     env["SEAM_ASCENDC_KB"] = str(db_path)
     subprocess.run(
-        [sys.executable, str(SCRIPTS_DIR / "explain_failure.py"), "--task", str(ws), "--no-notes"],
+        [sys.executable, str(AUTONOMOUS_DIR / "explain_failure.py"), "--task", str(ws), "--no-notes"],
         env=env, capture_output=True, text=True, check=True,
     )
     ev = json.loads((ws / "analysis" / "evidence.json").read_text(encoding="utf-8"))
@@ -945,9 +948,9 @@ def test_explain_failure_auto_attaches_kb_hints_for_build_and_runtime(tmp_path: 
 
 
 def test_raw_docs_auto_index_md_rst_and_sync_pruning(tmp_path: Path):
-    build_mod = _load_script("build_ascendc_kb")
-    query_mod = _load_script("query_kb")
-    sync_mod = _load_script("sync_ascendc_docs")
+    build_mod = _load_script("build_ascendc_kb", SCRIPTS_DIR)
+    query_mod = _load_script("query_kb", SCRIPTS_DIR)
+    sync_mod = _load_script("sync_ascendc_docs", SCRIPTS_DIR)
 
     # 1. Verify strict doc-only pruning removes .cpp/.py/.git and unrelated skills
     repo_copy = tmp_path / "agent-skills"
@@ -1024,9 +1027,9 @@ def test_raw_docs_auto_index_md_rst_and_sync_pruning(tmp_path: Path):
 
 
 def test_raw_examples_indexing_query_and_code_pruning(tmp_path: Path):
-    build_mod = _load_script("build_ascendc_kb")
-    query_mod = _load_script("query_kb")
-    sync_mod = _load_script("sync_ascendc_docs")
+    build_mod = _load_script("build_ascendc_kb", SCRIPTS_DIR)
+    query_mod = _load_script("query_kb", SCRIPTS_DIR)
+    sync_mod = _load_script("sync_ascendc_docs", SCRIPTS_DIR)
 
     # 1. Verify code_and_docs pruning keeps source/docs/CMakeLists and strips .git, binaries, and oversized files
     ops_repo = tmp_path / "ops_repo"
@@ -1182,7 +1185,7 @@ def test_fast_probe_numerical_contradiction_max_error_cap_and_int_input_summary(
 
 
 def test_make_task_card_preloads_kb_context_and_refresh_kb_only(tmp_path: Path):
-    build_mod = _load_script("build_ascendc_kb")
+    build_mod = _load_script("build_ascendc_kb", SCRIPTS_DIR)
     card_mod = _load_script("make_task_card")
 
     raw_examples = tmp_path / "raw_examples"
@@ -1213,6 +1216,7 @@ def test_make_task_card_preloads_kb_context_and_refresh_kb_only(tmp_path: Path):
     assert str(gm_kernel.resolve()) in ctx_text
     assert "DataCopyPad" in ctx_text
     assert "ops-math" in ctx_text
+    assert str(SCRIPTS_DIR / "query_kb.py") in ctx_text
     assert "kb_context.md" in hints_text
 
     # --refresh-kb-only updates kb_context.md without touching cases.csv
@@ -1220,7 +1224,7 @@ def test_make_task_card_preloads_kb_context_and_refresh_kb_only(tmp_path: Path):
     (task / "task_card" / "kb_context.md").unlink()
     proc = subprocess.run(
         [
-            sys.executable, str(SCRIPTS_DIR / "make_task_card.py"),
+            sys.executable, str(AUTONOMOUS_DIR / "make_task_card.py"),
             "--task", str(task), "--output", str(task / "task_card"),
             "--kb-db", str(db_path), "--refresh-kb-only",
         ],
@@ -1233,7 +1237,7 @@ def test_make_task_card_preloads_kb_context_and_refresh_kb_only(tmp_path: Path):
 
 
 def test_fast_iter_live_kb_hints_on_build_and_run_failures(tmp_path: Path, monkeypatch):
-    build_mod = _load_script("build_ascendc_kb")
+    build_mod = _load_script("build_ascendc_kb", SCRIPTS_DIR)
     fi = _load_script("fast_iter")
 
     inc = tmp_path / "inc"
@@ -1294,7 +1298,7 @@ def test_run_operator_agent_in_budget_repair_loop_triggers_once_and_records_roun
 
     proc = subprocess.run(
         [
-            "bash", str(SCRIPTS_DIR / "run_operator_agent.sh"),
+            "bash", str(AUTONOMOUS_DIR / "run_operator_agent.sh"),
             str(task_dir), str(kb_dir),
             "--target-soc", "Ascend910B3", "--device", "0",
             "--operator-output-dir", str(out_dir),
@@ -1313,6 +1317,9 @@ def test_run_operator_agent_in_budget_repair_loop_triggers_once_and_records_roun
     repair_prompt = (out_dir / "repair-1.prompt.txt").read_text(encoding="utf-8")
     assert "analysis/diagnosis.md" in repair_prompt
     assert "task_card/kb_context.md" in repair_prompt
+    assert str(AUTONOMOUS_DIR / "fast_iter.py") in repair_prompt
+    assert str(AUTONOMOUS_DIR / "review_solution.py") in repair_prompt
+    assert str(SCRIPTS_DIR / "query_kb.py") in repair_prompt
     assert (out_dir / "workspace" / "task_card" / "kb_context.md").is_file()
     # Initial call + empty-turn retry (no solution.json) + 1 closed-loop repair call = 3 calls
     calls = (tmp_path / "pi-calls.log").read_text().splitlines()
@@ -1507,7 +1514,7 @@ def test_run_operator_agent_transport_retry_in_place(tmp_path: Path):
 
     proc = subprocess.run(
         [
-            "bash", str(SCRIPTS_DIR / "run_operator_agent.sh"),
+            "bash", str(AUTONOMOUS_DIR / "run_operator_agent.sh"),
             str(task_dir), str(kb_dir),
             "--target-soc", "Ascend910B3", "--device", "0",
             "--operator-output-dir", str(out_dir),
@@ -1529,7 +1536,7 @@ def test_run_operator_agent_transport_retry_in_place(tmp_path: Path):
 
 def test_explain_failure_no_stale_plog_hijack_and_builtin_kernel_filtering(tmp_path: Path, monkeypatch):
     ef = _load_script("explain_failure")
-    ke = _load_script("kernel_eval")
+    ke = _load_script("kernel_eval", EVAL_DIR)
 
     # 1. Flux regression: 59 PASSED + 1 INCORRECT_NUMERICAL with stale plog containing ReduceMax_99 -> MUST stay E3_numerical!
     out = tmp_path / "run_flux"
@@ -1561,7 +1568,7 @@ def test_explain_failure_no_stale_plog_hijack_and_builtin_kernel_filtering(tmp_p
     )
 
     subprocess.run(
-        [sys.executable, str(SCRIPTS_DIR / "explain_failure.py"), "--task", str(ws), "--no-notes"],
+        [sys.executable, str(AUTONOMOUS_DIR / "explain_failure.py"), "--task", str(ws), "--no-notes"],
         capture_output=True, text=True, check=True,
     )
     ev = json.loads((ws / "analysis" / "evidence.json").read_text(encoding="utf-8"))
@@ -1606,12 +1613,15 @@ def test_npu_pool_exclusive_leases_fast_reserve_cooldown_crash_safe_and_cli(tmp_
     import pytest
     import signal
 
-    pool = _load_script("npu_pool")
+    pool = _load_script("npu_pool", EVAL_DIR)
     pdir = tmp_path / "pool"
 
     # 1. Explicit numeric device bypasses locking
     with pool.npu_lease("3", pool_dir=pdir, cards=[0, 1]) as dev:
         assert dev == 3
+    with pool.npu_lease(0, pool_dir=pdir, cards=[1]) as dev:
+        assert dev == 0
+    assert not pdir.exists()
 
     # 2. Exclusive leases across 2 cards
     with pool.acquire_npu(cards=[0, 1], pool_dir=pdir, kind="fast", fast_reserve=0) as c1:
@@ -1640,8 +1650,8 @@ def test_npu_pool_exclusive_leases_fast_reserve_cooldown_crash_safe_and_cli(tmp_
     # 5. OS crash-safety: SIGKILL child holding lock immediately frees the card for parent
     pdir_crash = tmp_path / "pool_crash"
     holder_script = (
-        f"import sys, time; sys.path.insert(0, {str(SCRIPTS_DIR)!r}); "
-        f"import npu_pool; from pathlib import Path; "
+        f"import sys, time; sys.path.insert(0, {str(SRC_DIR)!r}); "
+        f"from eval import npu_pool; from pathlib import Path; "
         f"ctx = npu_pool.acquire_npu(cards=[7], pool_dir=Path({str(pdir_crash)!r}), fast_reserve=0); "
         f"c = ctx.__enter__(); print(c, flush=True); time.sleep(60)"
     )
@@ -1665,7 +1675,7 @@ def test_npu_pool_exclusive_leases_fast_reserve_cooldown_crash_safe_and_cli(tmp_
     pdir_cli = tmp_path / "pool_cli"
     proc_run = subprocess.run(
         [
-            sys.executable, str(SCRIPTS_DIR / "npu_pool.py"),
+            sys.executable, str(EVAL_DIR / "npu_pool.py"),
             "--pool-dir", str(pdir_cli), "--cards", "4,5",
             "run", "--", sys.executable, "-c",
             "import os; print(os.environ['ASCEND_RT_VISIBLE_DEVICES'])",
@@ -1674,7 +1684,7 @@ def test_npu_pool_exclusive_leases_fast_reserve_cooldown_crash_safe_and_cli(tmp_
     )
     assert proc_run.stdout.strip() in {"4", "5"}
     proc_st = subprocess.run(
-        [sys.executable, str(SCRIPTS_DIR / "npu_pool.py"), "--pool-dir", str(pdir_cli), "--cards", "4,5", "status"],
+        [sys.executable, str(EVAL_DIR / "npu_pool.py"), "--pool-dir", str(pdir_cli), "--cards", "4,5", "status"],
         capture_output=True, text=True, check=True,
     )
     st_data = json.loads(proc_st.stdout)
@@ -1690,6 +1700,7 @@ def test_run_operator_agent_device_auto_prompt_and_eval_only(tmp_path: Path):
     out_dir = tmp_path / "out_auto"
 
     env = os.environ.copy()
+    env.update(SEAM_BENCHMARK_REFERENCE="false", SEAM_WARMUP_RUNS="2", SEAM_EVAL_ITERATIONS="3", SEAM_EVAL_SEED="0")
     env["SEAM_TMPDIR"] = str(tmp_path / "tmp")
     env["UV_CACHE_DIR"] = str(tmp_path / "uv")
     env["PIP_CACHE_DIR"] = str(tmp_path / "pip")
@@ -1699,7 +1710,7 @@ def test_run_operator_agent_device_auto_prompt_and_eval_only(tmp_path: Path):
 
     proc = subprocess.run(
         [
-            "bash", str(SCRIPTS_DIR / "run_operator_agent.sh"),
+            "bash", str(AUTONOMOUS_DIR / "run_operator_agent.sh"),
             str(task_dir), str(kb_dir),
             "--target-soc", "Ascend910B3", "--device", "auto",
             "--npu-pool", "2,3", "--build-jobs", "4",
@@ -1712,8 +1723,15 @@ def test_run_operator_agent_device_auto_prompt_and_eval_only(tmp_path: Path):
     assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
     prompt_txt = (out_dir / "test-auto-1.prompt.txt").read_text(encoding="utf-8")
     assert "dynamic NPU pool: 2,3" in prompt_txt
-    assert "npu_pool.py run" in prompt_txt
+    assert f"{EVAL_DIR / 'npu_pool.py'} run" in prompt_txt
+    assert f"{EVAL_DIR / 'kernel_eval.py'} full" in prompt_txt
+    assert f'kernel_eval.py smoke --task "{out_dir}/workspace" --kernelbench-root "{kb_dir}" --device auto' in prompt_txt
+    assert str(AUTONOMOUS_DIR / "fast_iter.py") in prompt_txt
+    assert str(SCRIPTS_DIR / "query_kb.py") in prompt_txt
     assert (out_dir / "workspace" / "triage.json").is_file()
+    assert json.loads((out_dir / "workspace/config.json").read_text()) == {
+        "benchmark_reference": False, "warmup_runs": 2, "iterations": 3, "seed": 0,
+    }
 
 
 def test_replay_full_concrete_next_action_for_single_and_few_case_convergence(tmp_path: Path):
@@ -1749,7 +1767,7 @@ def test_replay_full_concrete_next_action_for_single_and_few_case_convergence(tm
 
     proc = subprocess.run(
         [
-            sys.executable, str(SCRIPTS_DIR / "replay_full.py"),
+            sys.executable, str(AUTONOMOUS_DIR / "replay_full.py"),
             "--task", str(ws), "--repo-root", str(REPO_ROOT),
             "--device", "auto", "--print-next-action",
         ],
@@ -1760,6 +1778,8 @@ def test_replay_full_concrete_next_action_for_single_and_few_case_convergence(tm
     assert "HIGH-PASS-RATE GUARDRAIL" in out
     assert "ONLY remaining failing UUID: `Flux-051`" in out
     assert "[0, 31]" in out
+    assert str(AUTONOMOUS_DIR / "fast_iter.py") in out
+    assert str(AUTONOMOUS_DIR / "review_solution.py") in out
     assert f"--workloads Flux-051 --limit 1 --device auto --isolate" in out
 
     # 2. ChunkKdaBwd 46/50 (4 failing cases) emits STEP 1 single UUID + STEP 2 all 4 UUIDs + STEP 3 gate regression
@@ -1786,7 +1806,7 @@ def test_sanitizer_gm_address_resolution_null_ptr_debug_cmake_and_nonzero_filter
     fp = _load_script("fast_probe")
     rs = _load_script("run_sanitizer")
     ef = _load_script("explain_failure")
-    ke = _load_script("kernel_eval")
+    ke = _load_script("kernel_eval", EVAL_DIR)
 
     # 1. collect_gm_entries records exact data_ptr/end_ptr for tensors and marks None optional inputs
     q = torch.zeros((4, 8), dtype=torch.float32)
@@ -1900,7 +1920,7 @@ def test_kernel_eval_decoupled_timeouts_and_workspace_full_lock(tmp_path: Path, 
     import threading
     import time
 
-    ke = _load_script("kernel_eval")
+    ke = _load_script("kernel_eval", EVAL_DIR)
 
     # 1. Decoupled timeout resolution: raising suite timeout to 7200 does NOT inflate workload_timeout to 5400
     monkeypatch.delenv("SEAM_WORKLOAD_TIMEOUT", raising=False)
@@ -2025,7 +2045,7 @@ def test_run_operator_agent_two_phase_repair_reserve_and_full_context_transport_
 
     proc = subprocess.run(
         [
-            "bash", str(SCRIPTS_DIR / "run_operator_agent.sh"),
+            "bash", str(AUTONOMOUS_DIR / "run_operator_agent.sh"),
             str(task_dir), str(kb_dir),
             "--target-soc", "Ascend910B3", "--device", "0",
             "--operator-output-dir", str(out_dir),
@@ -2182,7 +2202,7 @@ def test_fast_iter_bisect_and_replay_size_boundary(tmp_path: Path, monkeypatch):
 def test_pipeline_audit_sigpipe_transport_stale_feedback_and_triage_guards(tmp_path: Path):
     ta = _load_script("triage_agent")
     sched = _load_script("schedule_operator_runs")
-    npu = _load_script("npu_pool")
+    npu = _load_script("npu_pool", EVAL_DIR)
 
     # 1. SIGPIPE regression: large (>150KB) Pi output containing TRANSPORT error must STILL retry under pipefail
     task_dir = tmp_path / "BigLogOp"
@@ -2211,7 +2231,7 @@ def test_pipeline_audit_sigpipe_transport_stale_feedback_and_triage_guards(tmp_p
 
     proc = subprocess.run(
         [
-            "bash", str(SCRIPTS_DIR / "run_operator_agent.sh"),
+            "bash", str(AUTONOMOUS_DIR / "run_operator_agent.sh"),
             str(task_dir), str(kb_dir),
             "--target-soc", "Ascend910B3", "--device", "0",
             "--operator-output-dir", str(out_dir),
@@ -2347,7 +2367,7 @@ def test_pipeline_audit_explain_diagnose_replay_task_card_and_review(tmp_path: P
     (rws / "solution.json").write_text("{broken json", encoding="utf-8")
     (rws / "fast_eval" / "result.json").write_text(json.dumps({"status": "passed", "candidate_id": "oldhash", "tested_uuids": ["u1"]}), encoding="utf-8")
     p_rev = subprocess.run(
-        [sys.executable, str(SCRIPTS_DIR / "review_solution.py"), "--task", str(rws), "--output", str(rws / "review.json")],
+        [sys.executable, str(AUTONOMOUS_DIR / "review_solution.py"), "--task", str(rws), "--output", str(rws / "review.json")],
         capture_output=True, text=True, check=False,
     )
     assert p_rev.returncode == 1
@@ -2356,7 +2376,7 @@ def test_pipeline_audit_explain_diagnose_replay_task_card_and_review(tmp_path: P
 
 
 def test_make_task_card_unfolds_reference_and_ranks_standalone_kb_samples(tmp_path: Path):
-    build_mod = _load_script("build_ascendc_kb")
+    build_mod = _load_script("build_ascendc_kb", SCRIPTS_DIR)
     card_mod = _load_script("make_task_card")
 
     raw_examples = tmp_path / "raw_examples"
@@ -2421,7 +2441,7 @@ def test_make_task_card_unfolds_reference_and_ranks_standalone_kb_samples(tmp_pa
         raw_examples_dir=raw_examples,
         cann_include=None,
     )
-    qmod = _load_script("query_kb")
+    qmod = _load_script("query_kb", SCRIPTS_DIR)
     mm_res = qmod.query_example(db_many, "matmul", limit=6)
     assert mm_res["results"] and mm_res["results"][0]["repo"] == "cann-samples"
     assert any(r["repo"] == "ops-math" and r["op_name"] == "matmul" for r in mm_res["results"])
@@ -2437,7 +2457,7 @@ def test_make_task_card_unfolds_reference_and_ranks_standalone_kb_samples(tmp_pa
     (task2 / "task_card" / "boundary_profile.json").write_text("{}", encoding="utf-8")
     subprocess.run(
         [
-            sys.executable, str(SCRIPTS_DIR / "make_task_card.py"),
+            sys.executable, str(AUTONOMOUS_DIR / "make_task_card.py"),
             "--task", str(task2), "--output", str(task2 / "task_card"),
             "--kb-db", str(db_many), "--refresh-kb-only",
         ],
@@ -2464,7 +2484,7 @@ def test_make_task_card_unfolds_reference_and_ranks_standalone_kb_samples(tmp_pa
         json.dumps({"sources": [{"path": "main.py", "content": main_ok}, {"path": "op_kernel/k.cpp", "content": "void k() {}\n"}]}),
         encoding="utf-8",
     )
-    subprocess.run([sys.executable, str(SCRIPTS_DIR / "review_solution.py"), "--task", str(rev_ws)], check=True)
+    subprocess.run([sys.executable, str(AUTONOMOUS_DIR / "review_solution.py"), "--task", str(rev_ws)], check=True)
     rep_ok = json.loads((rev_ws / "review.json").read_text(encoding="utf-8"))
     assert not any("unauthorized torch/torch_npu API" in w for w in rep_ok["warnings"])
 
@@ -2474,7 +2494,7 @@ def test_make_task_card_unfolds_reference_and_ranks_standalone_kb_samples(tmp_pa
         json.dumps({"sources": [{"path": "main.py", "content": main_bad}, {"path": "op_kernel/k.cpp", "content": "void k() {}\n"}]}),
         encoding="utf-8",
     )
-    subprocess.run([sys.executable, str(SCRIPTS_DIR / "review_solution.py"), "--task", str(rev_ws)], check=True)
+    subprocess.run([sys.executable, str(AUTONOMOUS_DIR / "review_solution.py"), "--task", str(rev_ws)], check=True)
     rep_bad = json.loads((rev_ws / "review.json").read_text(encoding="utf-8"))
     assert any("torch.matmul" in w for w in rep_bad["warnings"])
 
@@ -2484,7 +2504,7 @@ def test_make_task_card_unfolds_reference_and_ranks_standalone_kb_samples(tmp_pa
         json.dumps({"sources": [{"path": "main.py", "content": main_syn}, {"path": "op_kernel/k.cpp", "content": "void k() {}\n"}]}),
         encoding="utf-8",
     )
-    p_syn = subprocess.run([sys.executable, str(SCRIPTS_DIR / "review_solution.py"), "--task", str(rev_ws)], check=False)
+    p_syn = subprocess.run([sys.executable, str(AUTONOMOUS_DIR / "review_solution.py"), "--task", str(rev_ws)], check=False)
     assert p_syn.returncode == 1
     rep_syn = json.loads((rev_ws / "review.json").read_text(encoding="utf-8"))
     assert any("syntax error" in c.lower() for c in rep_syn["critical"])
@@ -2519,14 +2539,14 @@ def test_scheduler_resume_existing_detects_real_and_symlinked_workspaces(tmp_pat
     tasks_json.write_text("[]", encoding="utf-8")
     proc = subprocess.run(
         [
-            sys.executable, str(SCRIPTS_DIR / "schedule_operator_runs.py"),
+            sys.executable, str(AUTONOMOUS_DIR / "schedule_operator_runs.py"),
             "--tasks", str(tasks_json),
             "--data-root", str(tmp_path),
             "--kernelbench-root", str(tmp_path),
             "--output-root", str(tmp_path / "out"),
             "--resume-existing",
         ],
-        capture_output=True, text=True, check=False,
+        cwd=tmp_path, capture_output=True, text=True, check=False,
     )
     assert proc.returncode == 0, proc.stderr
 
@@ -2723,8 +2743,8 @@ def test_general_instruments_branch_coverage_microscope_grouping_initcheck_and_s
     # 4a. --batch-timeout 2
     sched_out_bt = tmp_path / "sched_bt"
     wrapper_bt = (
-        f"import sys; sys.path.insert(0, {str(SCRIPTS_DIR)!r}); "
-        f"import schedule_operator_runs as s; from pathlib import Path; "
+        f"import sys; sys.path.insert(0, {str(SRC_DIR)!r}); "
+        f"from autonomous import schedule_operator_runs as s; from pathlib import Path; "
         f"s.RUNNER = Path({str(fake_runner)!r}); "
         f"sys.argv = ['schedule_operator_runs.py', '--tasks', {str(tasks_file)!r}, "
         f"'--data-root', {str(tmp_path)!r}, '--kernelbench-root', {str(tmp_path)!r}, "
@@ -2743,8 +2763,8 @@ def test_general_instruments_branch_coverage_microscope_grouping_initcheck_and_s
     child_pid_file.unlink(missing_ok=True)
     sched_out_sig = tmp_path / "sched_sig"
     wrapper_sig = (
-        f"import sys; sys.path.insert(0, {str(SCRIPTS_DIR)!r}); "
-        f"import schedule_operator_runs as s; from pathlib import Path; "
+        f"import sys; sys.path.insert(0, {str(SRC_DIR)!r}); "
+        f"from autonomous import schedule_operator_runs as s; from pathlib import Path; "
         f"s.RUNNER = Path({str(fake_runner)!r}); "
         f"sys.argv = ['schedule_operator_runs.py', '--tasks', {str(tasks_file)!r}, "
         f"'--data-root', {str(tmp_path)!r}, '--kernelbench-root', {str(tmp_path)!r}, "
@@ -2800,7 +2820,7 @@ def test_resume_schema_upgrade_regression_memory_and_stagnation_breaker(tmp_path
     (out_card / "validation" / "module.py").write_text(custom_mod, encoding="utf-8")
 
     proc_up = subprocess.run(
-        [sys.executable, str(SCRIPTS_DIR / "make_task_card.py"), "--task", str(task), "--output", str(out_card), "--upgrade-if-stale"],
+        [sys.executable, str(AUTONOMOUS_DIR / "make_task_card.py"), "--task", str(task), "--output", str(out_card), "--upgrade-if-stale"],
         capture_output=True, text=True, check=True,
     )
     res_up = json.loads(proc_up.stdout)
@@ -2812,7 +2832,7 @@ def test_resume_schema_upgrade_regression_memory_and_stagnation_breaker(tmp_path
 
     # Second run is a fast no-op (upgraded=False)
     proc_noop = subprocess.run(
-        [sys.executable, str(SCRIPTS_DIR / "make_task_card.py"), "--task", str(task), "--output", str(out_card), "--upgrade-if-stale"],
+        [sys.executable, str(AUTONOMOUS_DIR / "make_task_card.py"), "--task", str(task), "--output", str(out_card), "--upgrade-if-stale"],
         capture_output=True, text=True, check=True,
     )
     assert json.loads(proc_noop.stdout)["upgraded"] is False
@@ -2837,7 +2857,7 @@ def test_resume_schema_upgrade_regression_memory_and_stagnation_breaker(tmp_path
     }
     (ws / "final-feedback.jsonl").write_text(json.dumps(run1) + "\n", encoding="utf-8")
     subprocess.run(
-        [sys.executable, str(SCRIPTS_DIR / "replay_full.py"), "--task", str(ws), "--device", "0"],
+        [sys.executable, str(AUTONOMOUS_DIR / "replay_full.py"), "--task", str(ws), "--device", "0"],
         capture_output=True, text=True, check=True,
     )
     r1 = json.loads((ws / "replay.json").read_text(encoding="utf-8"))
@@ -2857,7 +2877,7 @@ def test_resume_schema_upgrade_regression_memory_and_stagnation_breaker(tmp_path
     }
     (ws / "final-feedback.jsonl").write_text(json.dumps(run1) + "\n" + json.dumps(run2) + "\n", encoding="utf-8")
     subprocess.run(
-        [sys.executable, str(SCRIPTS_DIR / "replay_full.py"), "--task", str(ws), "--device", "0"],
+        [sys.executable, str(AUTONOMOUS_DIR / "replay_full.py"), "--task", str(ws), "--device", "0"],
         capture_output=True, text=True, check=True,
     )
     r2 = json.loads((ws / "replay.json").read_text(encoding="utf-8"))
@@ -2994,16 +3014,15 @@ def test_review_static_pitfall_warnings_and_explain_ref_nan_and_isolated_pass(tm
 
 
 def test_scheduler_input_cpu_reset_507035_cascade_and_inplace_buffer_guard(tmp_path: Path, monkeypatch):
-    """Verify the 4 general infrastructure fixes from 2026-12-10 L4 root-cause analysis:
+    """Verify the infrastructure fixes from 2026-12-10 L4 root-cause analysis:
     1) schedule_operator_runs disable_input_cpu resets after the single retry attempt (no permanent latch);
     2) 507035 recognized across explain_failure/kernel_eval + H2D stream-latch cascade detected & surfaced;
-    3) review_solution detects in-place writes into run(...) input parameters (false-pass aliasing guard);
-    4) run_operator_agent.sh writes lean default config.json when missing without clobbering existing ones.
+    3) review_solution detects in-place writes into run(...) input parameters (false-pass aliasing guard).
     """
     sched = _load_script("schedule_operator_runs")
     ef = _load_script("explain_failure")
     rf = _load_script("replay_full")
-    ke = _load_script("kernel_eval")
+    ke = _load_script("kernel_eval", EVAL_DIR)
     rev = _load_script("review_solution")
 
     # 1. disable_input_cpu is a single-attempt override, NOT a permanent latch
@@ -3106,12 +3125,6 @@ def test_scheduler_input_cpu_reset_507035_cascade_and_inplace_buffer_guard(tmp_p
     }
     assert rev.check_inplace_input_mutation(tmp_path, sol_clean) == []
 
-    # 4. run_operator_agent.sh default config.json template exists in script
-    sh_text = (SCRIPTS_DIR / "run_operator_agent.sh").read_text(encoding="utf-8")
-    assert 'if [[ ! -f "$WORKSPACE/config.json" ]]; then' in sh_text
-    assert '"warmup_runs": ${SEAM_WARMUP_RUNS:-0}' in sh_text
-    assert '"iterations": ${SEAM_EVAL_ITERATIONS:-1}' in sh_text
-
 
 def test_fast_probe_runtime_aliasing_detection_and_explain_surface(tmp_path: Path, monkeypatch):
     """Verify runtime pointer/slice aliasing detection + isolated independent-input check in fast_probe,
@@ -3181,9 +3194,6 @@ def test_fast_probe_runtime_aliasing_detection_and_explain_surface(tmp_path: Pat
     assert "aliasing_false_pass" in (ws_al / "analysis" / "failure-card.md").read_text(encoding="utf-8")
     na_al = rf.format_next_action_prompt(ws_al, REPO_ROOT, device="0")
     assert "FALSE-PASS ALIASING WARNING" in na_al
-
-
-
 
 
 

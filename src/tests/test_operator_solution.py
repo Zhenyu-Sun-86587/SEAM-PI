@@ -2,12 +2,14 @@
 
 import hashlib
 import json
+import subprocess
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
-from core.operator_benchmark import evaluate_and_summarize_operator, validate_operator_artifact
 from core.operator_solution import initialize_operator_solution, pack_operator_solution
+from workflow.operator_benchmark import evaluate_and_summarize_operator, validate_operator_artifact
 
 
 def write_candidate(root: Path) -> Path:
@@ -195,16 +197,20 @@ def test_evaluation_uses_frozen_packed_candidate(tmp_path: Path, monkeypatch: py
     before = solution.read_bytes()
     (task_dir / "workload.jsonl").write_text('{"uuid": "case-001"}\n')
 
-    def evaluate(task, snapshot, kernelbench_root, traces, **kwargs):
+    def launch(command, **kwargs):
+        snapshot = Path(command[command.index("--solution") + 1])
+        traces = Path(command[command.index("-o") + 1])
+        assert kwargs["env"]["SEAM_OPERATOR_EVALUATION_ROOT"] == str(traces.parent)
         assert snapshot != solution
         assert snapshot.read_bytes() == before
         assert snapshot.stat().st_mode & 0o222 == 0
         solution.write_text('{"sources": []}')
         assert snapshot.read_bytes() == before
         traces.write_text(json.dumps({"uuid": "case-001", "evaluation": {"status": "PASSED"}}) + "\n")
-        return {"evaluation_status": "completed", "traces_path": str(traces)}
+        return Mock(wait=Mock(return_value=0))
 
-    monkeypatch.setattr("core.operator_benchmark.run_kernelbench_eval", evaluate)
+    monkeypatch.setenv("SEAM_ASCEND_DEVICE", "0")
+    monkeypatch.setattr(subprocess, "Popen", launch)
     result = evaluate_and_summarize_operator(task_dir, solution, tmp_path, tmp_path / "output")
 
     assert result["operator_passed"] is True

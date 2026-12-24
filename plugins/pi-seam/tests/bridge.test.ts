@@ -5,10 +5,11 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { parse } from 'yaml'
-import { DomainBridge, supportedValidators } from '../src/bridge.js'
-import { failureEvidence } from '../src/evidence.js'
-import { resolve } from '../src/expressions.js'
-import type { Data, Execution, Workflow } from '../src/types.js'
+import { DomainBridge, supportedValidators } from '../src/workflow/bridge.js'
+import { failureEvidence } from '../src/workflow/evidence.js'
+import { resolve } from '../src/workflow/expressions.js'
+import { compactHistoryEntry } from '../src/workflow/history-compactor.js'
+import type { Data, Execution, Workflow } from '../src/workflow/types.js'
 
 const repository = fileURLToPath(new URL('../../../', import.meta.url))
 const python = process.env.SEAM_TEST_PYTHON ?? 'python3'
@@ -78,7 +79,9 @@ test('bridge rejects missing prerequisites before hardware evaluation', async co
 
 test('evaluation cannot consume missing or stale candidates', async context => {
   const { execution, call } = await fixture(context)
-  assert.equal((await call('operator_kernelbench_eval')).output.failure_category, 'candidate_missing')
+  const blocked = await call('operator_kernelbench_eval')
+  assert.equal(blocked.output.failure_category, 'candidate_missing')
+  assert.equal(blocked.output.evaluation_valid, false)
   execution.scope.loop_state.operator_artifact_state = { stale_candidate: true, candidate_evaluable: false }
   assert.equal((await call('operator_kernelbench_eval')).output.failure_category, 'stale_candidate')
 })
@@ -86,9 +89,16 @@ test('evaluation cannot consume missing or stale candidates', async context => {
 test('over-budget prompts retain artifacts and suggestions from the last two rounds', async context => {
   const { root, bridge, execution } = await fixture(context)
   execution.phase = { id: 'repair', agent: 'fixer', prompt_template: 'repair_operator_fixer_kernelbench_ascendc' }
+  const partial = compactHistoryEntry(2, 'failure', {
+    evaluation_status: 'timeout', operator_passed: false, failure_category: 'candidate',
+    evaluation_scope: 'candidate', evaluation_completeness: 'partial', first_failure_workload: '',
+    exit_code: 124, timeout_classification: 'partial_trace_timeout', total_workloads: 4,
+    passed_workloads: 4, expected_workloads: 10, workload_pass_rate: 1, not_run_count: 6,
+    feedback_path: '/partial/feedback.json', trace_complete: false,
+  }, root)
   execution.scope.loop_history = [
     { iteration: 1, status: 'old-round' },
-    { iteration: 2, outputs: { artifact: { sha256: 'fixture-sha' } } },
+    { ...partial, outputs: { artifact: { sha256: 'fixture-sha' } } },
     { iteration: 3, outputs: { error_analysis: { recommendation: 'inspect the actual source types' } } },
   ]
   const prompt = await bridge.render(execution)
@@ -97,6 +107,9 @@ test('over-budget prompts retain artifacts and suggestions from the last two rou
   const oversized = await limited.render(execution)
   assert.doesNotMatch(oversized, /old-round/)
   assert.match(oversized, /fixture-sha/)
+  assert.ok(oversized.includes('/partial/feedback.json'))
+  assert.match(oversized, /"trace_complete": false/)
+  assert.match(oversized, /"not_run_count": 6/)
   assert.match(oversized, /inspect the actual source types/)
 })
 
@@ -148,7 +161,7 @@ test('timeout analysis prompt exposes process metadata and workload-matched prof
 
 test('all KernelBench templates render with workflow mappings and prior phase evidence', async context => {
   const { bridge, execution } = await fixture(context)
-  const workflow = parse(await readFile(join(repository, 'src/workflows/npu_kernelbench_custom_op.yaml'), 'utf8')) as Workflow
+  const workflow = parse(await readFile(join(repository, 'src/workflow/npu_kernelbench_custom_op.yaml'), 'utf8')) as Workflow
   const phases = [...workflow.phases, ...Object.values(workflow.sub_workflows ?? {}).flatMap(loop => loop.phases)]
   const prompts = phases.filter(phase => phase.prompt_template)
   assert.equal(new Set(prompts.map(phase => phase.prompt_template)).size, 6)
@@ -163,7 +176,7 @@ test('all KernelBench templates render with workflow mappings and prior phase ev
 
 test('the bridge supports exactly the installed operator validators', async context => {
   const { bridge, execution } = await fixture(context)
-  const files = await readdir(join(repository, 'src/validators'))
+  const files = await readdir(join(repository, 'src/workflow/validators'))
   const installed = files.filter(file => /^validate_operator_\w+\.py$/.test(file)).map(file => file.slice('validate_'.length, -3))
   assert.deepEqual(supportedValidators, new Set(installed))
   for (const validator of installed) {
