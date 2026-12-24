@@ -60,7 +60,7 @@ def test_operator_launcher_starts_pi_directly_and_preserves_loopback_proxy_exclu
     launcher = tmp_path / "src/workflow/run_operator.sh"
     launcher.parent.mkdir(parents=True)
     launcher.write_bytes(LAUNCHER.read_bytes())
-    entry = tmp_path / "plugins/pi-seam/dist/workflow/operator.js"
+    entry = tmp_path / "src/workflow/pi/dist/operator.js"
     entry.parent.mkdir(parents=True)
     entry.touch()
     node = tmp_path / "node"

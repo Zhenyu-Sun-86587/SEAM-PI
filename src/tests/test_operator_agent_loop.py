@@ -39,7 +39,7 @@ def _pi_env(tmp_path: Path, behavior: str) -> dict[str, str]:
         f"#!{sys.executable}\n"
         "import json, os, sys\nfrom pathlib import Path\n"
         "entry, mode, filename = sys.argv[1:]\n"
-        f"assert entry == {str(REPO_ROOT / 'plugins/pi-seam/dist/autonomous/agent.js')!r}\n"
+        f"assert entry == {str(AUTONOMOUS_DIR / 'pi/dist/agent.js')!r}\n"
         "assert Path.cwd().name == 'workspace' and Path('definition.json').is_file()\n"
         "prompt = Path(filename).read_text()\n"
         "env = os.environ\n"

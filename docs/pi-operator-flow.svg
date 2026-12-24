@@ -1,15 +1,15 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 736 508" role="img" aria-labelledby="title desc">
-  <title id="title">工作流和自主版独立运行，共用 Pi 和同一套评测</title>
-  <desc id="desc">工作流通过 Python API、自主版通过命令行提交候选，评测器统一调用 KernelBench。只有全量记录完整且全部通过，工作流才进入报告阶段。</desc>
+  <title id="title">工作流和自主版各用一套 Pi，共用同一套评测</title>
+  <desc id="desc">两边各自维护 Agent Loop 和 npm 依赖。工作流通过 Python API、自主版通过命令行提交候选，评测器统一调用 KernelBench。只有全量记录完整且全部通过，工作流才进入报告阶段。</desc>
   <style>
     svg { --ink:var(--foreground,#172b39); --paper:var(--background,#fff); --line:var(--border,#c7d1d8); --dim:var(--muted-foreground,#536470); --route:var(--chart-1,#086c83) }
     text { font:13px system-ui,sans-serif; fill:var(--ink); text-anchor:middle }
-    .heading { font-size:15px; font-weight:600; text-anchor:start }
+    .heading { font-size:15px; font-weight:500; text-anchor:start }
     rect { fill:var(--paper); stroke:var(--line); rx:6px }
     .main rect { stroke:var(--route) }
     .edge,.branch { fill:none; stroke:var(--route); stroke-width:1.6; marker-end:url(#arrow) }
     .branch { stroke:var(--dim); stroke-width:1.2; stroke-dasharray:4 3; marker-end:url(#other) }
-    .label { font-size:11.5px; fill:var(--dim); paint-order:stroke; stroke:var(--paper); stroke-width:4; stroke-linejoin:round }
+    .label { font-size:11px; fill:var(--dim); paint-order:stroke; stroke:var(--paper); stroke-width:4; stroke-linejoin:round }
     .caption { font-size:12px; fill:var(--dim) }
   </style>
   <defs>
@@ -18,25 +18,30 @@
   </defs>
   <rect width="736" height="508" style="stroke:none;rx:0"/>
   <g id="dependencies">
-    <text class="heading" x="12" y="23">两种策略的执行依赖</text>
-    <rect x="12" y="42" width="336" height="50"/>
-    <text x="180" y="62">共享 Pi SDK · 1.11.0</text>
-    <text class="caption" x="180" y="81">shared 管理模型调用、工具和会话</text>
+    <g id="kernels" class="main">
+      <text class="heading" x="12" y="23">两套 Pi 分别锁定 npm 依赖</text>
+      <rect x="12" y="42" width="162" height="50" stroke-width="1.6"/>
+      <text x="93" y="62">工作流 Agent Loop</text>
+      <text class="caption" x="93" y="81">src/workflow/pi</text>
+      <rect x="186" y="42" width="162" height="50" stroke-width="1.6"/>
+      <text x="267" y="62">自主版 Agent Loop</text>
+      <text class="caption" x="267" y="81">src/autonomous/pi</text>
+    </g>
     <path class="edge" d="M93 139V93"/><text class="label" x="93" y="121">按角色调用</text>
     <path class="edge" d="M267 139V93"/><text class="label" x="267" y="121">单会话迭代</text>
     <rect x="12" y="139" width="162" height="81"/>
-    <text x="93" y="160">工作流 · workflow</text>
+    <text x="93" y="160">工作流</text>
     <text class="caption" x="93" y="182">run_operator.sh</text>
     <text class="caption" x="93" y="203">按 YAML 调度修复循环</text>
     <rect x="186" y="139" width="162" height="81"/>
-    <text x="267" y="160">自主版 · autonomous</text>
+    <text x="267" y="160">自主 Agent</text>
     <text class="caption" x="267" y="182">run_operator_agent.sh</text>
     <text class="caption" x="267" y="203">调试、选择候选、续跑</text>
     <path class="edge" d="M93 220V266"/><text class="label" x="93" y="246">Python API 提交快照</text>
     <path class="edge" d="M267 220V266"/><text class="label" x="267" y="246">命令行提交候选</text>
     <g class="main">
       <rect x="12" y="267" width="336" height="72" stroke-width="1.6"/>
-      <text x="180" y="288" style="font-weight:600">独立评测 · src/eval/kernel_eval.py</text>
+      <text x="180" y="288" style="font-weight:500">统一评测：src/eval/kernel_eval.py</text>
       <text class="caption" x="180" y="309">统一选卡、超时和计分规则</text>
       <text class="caption" x="180" y="327">将通过率、完整度和结论写入 feedback.json</text>
     </g>

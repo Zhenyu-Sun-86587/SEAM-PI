@@ -497,7 +497,7 @@ run_pi_once() {
     export SEAM_BASH_TIMEOUT_MS="$BASH_TIMEOUT_MS" SEAM_BASH_MAX_TIMEOUT_MS="$BASH_MAX_TIMEOUT_MS"
     export NO_PROXY='127.0.0.1,localhost,::1' no_proxy='127.0.0.1,localhost,::1'
     timeout --signal=TERM --kill-after=120s "$run_timeout" \
-      node "$REPO_ROOT/plugins/pi-seam/dist/autonomous/agent.js" operator "$prompt_file"
+      node "$AUTONOMOUS_DIR/pi/dist/agent.js" operator "$prompt_file"
   ) >> "$OUT/agent.log" 2>&1
   RC=$?
   set -e

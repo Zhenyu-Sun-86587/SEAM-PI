@@ -41,10 +41,8 @@ else
   while IFS= read -r path; do
     LINT_FILES+=("$path")
   done < <(
-    find src/ -name "*.py" \
-      -not -path "*/tests/*" \
-      -not -path "*/.git/*" \
-      -not -path "*/__pycache__/*" \
+    find src/ -type d \( -name tests -o -name .git -o -name __pycache__ -o -name node_modules \) -prune \
+      -o -name "*.py" -print \
       | sort
   )
 fi

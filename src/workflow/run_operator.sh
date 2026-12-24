@@ -4,7 +4,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd -P)"
-PLUGIN_DIR="$REPO_ROOT/plugins/pi-seam"
+PI_DIR="$REPO_ROOT/src/workflow/pi"
 
 usage() {
   cat <<'USAGE'
@@ -72,7 +72,7 @@ done
 [[ $PYTHON_BIN == /* ]] || PYTHON_BIN="$PWD/$PYTHON_BIN"
 command -v node >/dev/null || fail 'Install Node.js >=22.19.0'
 command -v bwrap >/dev/null || fail 'Install bubblewrap to isolate workflow bash tools'
-[[ -f $PLUGIN_DIR/dist/workflow/operator.js ]] || fail 'Build plugins/pi-seam first: npm ci --ignore-scripts && npm run build:workflow'
+[[ -f $PI_DIR/dist/operator.js ]] || fail "Build Pi in $PI_DIR first: npm ci --ignore-scripts && npm run build"
 
 TASK_NAME="$(basename "$TASK_DIR")"
 LEVEL=unknown
@@ -100,7 +100,7 @@ export NO_PROXY="${NO_PROXY:+$NO_PROXY,}${no_proxy:+$no_proxy,}127.0.0.1,localho
 if [[ -z ${!SEAM_API_KEY_ENV:-} && $SEAM_BASE_URL =~ ^https?://(localhost|127\.0\.0\.1)(:|/|$) ]]; then export "$SEAM_API_KEY_ENV=EMPTY"; fi
 printf 'Runtime: Pi\nOperator: %s (%s)\nModel: %s/%s\nWorkspace: %s\nState: %s/run-root/%s/state.json\n' \
   "$TASK_NAME" "$LEVEL" "$SEAM_PROVIDER" "$SEAM_MODEL" "$WORKSPACE" "$OUTPUT_DIR" "$RUN_ID"
-node "$PLUGIN_DIR/dist/workflow/operator.js" "$RUN_ID" "$WORKSPACE" "$OUTPUT_DIR" "$KERNELBENCH_ROOT" \
+node "$PI_DIR/dist/operator.js" "$RUN_ID" "$WORKSPACE" "$OUTPUT_DIR" "$KERNELBENCH_ROOT" \
   "$TARGET_SOC" "$LEVEL" "$POLICY_PATH" "$PYTHON_BIN" "$PHASE_TIMEOUT" &
 child=$!
 trap 'kill -TERM "$child" 2>/dev/null || true; wait "$child" || true; exit 130' INT TERM

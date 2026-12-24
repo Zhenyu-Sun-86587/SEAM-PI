@@ -10,7 +10,7 @@ from pathlib import Path
 
 from eval.npu_pool import run_with_pg_timeout
 
-AGENT_JS = Path(__file__).resolve().parents[2] / "plugins/pi-seam/dist/autonomous/agent.js"
+AGENT_JS = Path(__file__).resolve().parent / "pi/dist/agent.js"
 
 
 def add_model_arguments(parser: argparse.ArgumentParser) -> None:
