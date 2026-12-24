@@ -2,23 +2,15 @@ import { conditionDecision, pythonString, resolve, truth } from './expressions.j
 import { failureEvidence } from './evidence.js'
 import { compactHistoryEntry, summarizeHistory, type CompactHistory } from './history-compactor.js'
 import type { Data, Result, Scope } from './types.js'
+import type { WorkflowCommand } from './workflow-transport.js'
 
-type AgentCall = (prompt: string, options: { label: string }) => Promise<unknown>
-
-export function createRuntime(context: Data, globals: Data, token: string, agent: AgentCall, phase: (title: string) => void, outputDir: string) {
+export function createRuntime(context: Data, globals: Data, rpc: (command: WorkflowCommand) => Promise<Data>, outputDir: string) {
   const scope: Scope = { state: {}, context, globals, loop_vars: {}, loop_state: {}, loop_history: [], step_outputs: {} }
   let currentPhase = ''
-  const rpc = async (action: string, payload: Data): Promise<Data> => {
-    const response = await agent(JSON.stringify({ version: 1, token, action, ...payload }), { label: `seam:${action}` })
-    if (typeof response !== 'string') throw new Error('SEAM provider did not return JSON text')
-    const envelope = JSON.parse(response)
-    if (envelope?.version !== 1 || envelope.ok !== true || !envelope.value || typeof envelope.value !== 'object' || Array.isArray(envelope.value)) throw new Error('Invalid SEAM provider response')
-    return envelope.value
-  }
-  const artifact = async (name: string, value: unknown): Promise<void> => { await rpc('artifact', { name, value }) }
+  const artifact = async (name: string, value: unknown): Promise<void> => { await rpc({ action: 'artifact', name, value }) }
   const checkpoint = async (id: string, current: Scope): Promise<void> => {
     currentPhase = id
-    await rpc('checkpoint', { currentPhase, state: current.state })
+    await rpc({ action: 'checkpoint', currentPhase, state: current.state })
   }
   const matches = async (condition: string, current: Scope, stop = false): Promise<boolean> => {
     const decision = conditionDecision(condition, current, stop)
@@ -27,10 +19,9 @@ export function createRuntime(context: Data, globals: Data, token: string, agent
   }
   return {
     scope, artifact, checkpoint, matches, resolve, truth,
-    start: async () => { scope.state = (await rpc('hooks', { point: 'workflow_start', state: scope.state, status: 'running' })).state as Data },
+    start: async () => { scope.state = (await rpc({ action: 'hooks', point: 'workflow_start', state: scope.state })).state as Data },
     finish: () => checkpoint(currentPhase, scope),
-    enter: async (id: string, title: string, current: Scope) => { phase(title); await checkpoint(id, current) },
-    leaf: async (id: string, input: Data, current: Scope): Promise<Result> => await rpc('step', { phaseId: id, input, scope: current }) as unknown as Result,
+    leaf: async (id: string, input: Data, current: Scope): Promise<Result> => await rpc({ action: 'step', phaseId: id, input, scope: current }) as unknown as Result,
     record: async (id: string, input: Data, result: Result, current: Scope): Promise<Result> => {
       result.output.framework_execution_status = result.status
       await artifact(id, { phase: id, iteration: current.loop_state.iteration, input, result })

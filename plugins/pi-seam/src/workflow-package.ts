@@ -6,7 +6,7 @@ import { compilerVersion, generateWorkflow, type CompiledWorkflow } from './work
 import { checkOperatorWorkflow } from './preflight.js'
 import type { Workflow } from './types.js'
 
-const runtimeVersion = 'seam-stage-runtime/1'
+const runtimeVersion = 'seam-stage-runtime/2'
 const digest = (value: string): string => createHash('sha256').update(value).digest('hex')
 const encode = (value: unknown): string => `${JSON.stringify(value, null, 2)}\n`
 interface PackageManifest {
@@ -31,7 +31,7 @@ async function repositoryBindings(repository: string): Promise<Record<string, st
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error }
   }
   const localSkills = !await isDirectory(join(repository, '.skills')) && await isDirectory(join(repository, '../.skills')) ? '../.skills' : '.skills'
-  for (const root of ['src/prompts', 'src/validators', 'src/core', '.memory/skills', localSkills, 'plugins/dsh-seam/python']) {
+  for (const root of ['src/prompts', 'src/validators', 'src/core', '.memory/skills', localSkills, 'plugins/pi-seam/python']) {
     const visit = async (relative: string): Promise<void> => {
       let entries
       try { entries = await readdir(join(repository, relative), { withFileTypes: true }) }
@@ -45,7 +45,7 @@ async function repositoryBindings(repository: string): Promise<Record<string, st
     }
     await visit(root)
   }
-  for (const filename of ['plugins/dsh-seam/package.json', 'plugins/dsh-seam/dist/phase-executor.js', 'plugins/dsh-seam/dist/dsh-runtime.js', 'plugins/dsh-seam/dist/bridge.js', 'plugins/dsh-seam/dist/contracts.js']) {
+  for (const filename of ['plugins/pi-seam/package.json', 'plugins/pi-seam/package-lock.json', 'plugins/pi-seam/dist/phase-executor.js', 'plugins/pi-seam/dist/pi-runtime.js', 'plugins/pi-seam/dist/pi-agent.js', 'plugins/pi-seam/dist/bridge.js', 'plugins/pi-seam/dist/contracts.js']) {
     try { bindings[filename] = digest(await readFile(join(repository, filename), 'utf8')) }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
   }

@@ -7,23 +7,17 @@ Uses the same provider/model/base_url/api_key as the main agent.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import os
-import re
-import shutil
-import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
-from npu_pool import is_auto_device, run_with_pg_timeout  # noqa: E402
+from npu_pool import run_with_pg_timeout  # noqa: E402
+from pi_readonly_agent import add_model_arguments, run_readonly_agent  # noqa: E402
 
 REPO_ROOT = HERE.parent.parent
-CONFIG_FALLBACK = Path("/home/yiding/seam/.opencode/opencode.jsonc")
 ALLOWED_STAGES = {
     "build",
     "input_gen",
@@ -44,18 +38,6 @@ def _read_json(path: Path) -> dict:
         return data if isinstance(data, dict) else {}
     except (json.JSONDecodeError, OSError):
         return {}
-
-
-def _resolve_api_key(api_key_env: str) -> str:
-    key = os.environ.get(api_key_env, "") or os.environ.get("CHUANGZHI_KEY", "")
-    if not key and CONFIG_FALLBACK.is_file():
-        text = CONFIG_FALLBACK.read_text(encoding="utf-8", errors="replace")
-        idx = text.find('"chuangzhi"')
-        if idx >= 0:
-            m = re.search(r'"apiKey"\s*:\s*"([^"]+)"', text[idx:])
-            if m:
-                key = m.group(1)
-    return key
 
 
 def _snapshot_protected(task: Path) -> dict[Path, bytes]:
@@ -213,71 +195,19 @@ def _write_plan_compat(out_dir: Path, diag: dict) -> None:
     (out_dir / "plan.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def _run_dsh_diagnostic(
+def _run_pi_diagnostic(
     task: Path,
     out_dir: Path,
-    device: int | str,
-    timeout_s: int,
-    provider: str,
-    model: str,
-    base_url: str,
-    api_key_env: str,
-    api_key: str,
-    profile: str,
+    args: argparse.Namespace,
     fallback_stage: str = "process",
 ) -> dict | None:
-    dsh_bin = shutil.which("dsh")
-    if not dsh_bin or not api_key:
-        return None
-
-    diag_json = out_dir / "diagnosis.json"
-    if diag_json.exists():
-        diag_json.unlink()
-
     cards_dir = REPO_ROOT / "knowledge" / "ascendc_8.3rc1" / "cards"
-    auto_dev = is_auto_device(device)
-    dev_line = (
-        f"NPU device: auto (dynamic NPU pool — pass --device auto to fast_iter.py / run_sanitizer.py; "
-        f"wrap any ad-hoc torch_npu command with `python {HERE / 'npu_pool.py'} run -- <cmd>`; NEVER set ASCEND_RT_VISIBLE_DEVICES=auto)"
-        if auto_dev
-        else f"NPU device: {device} (ASCEND_RT_VISIBLE_DEVICES={device})"
-    )
-    bash_max_ms = max(600000, int(timeout_s) * 1000)
-    patch_text = (
-        "- id: tool-bash\n"
-        "  disabled: false\n"
-        "- id: bash-sandbox\n"
-        "  config:\n"
-        "    timeoutMs: 120000\n"
-        f"    maxTimeoutMs: {bash_max_ms}\n"
-        "- id: tool-fs\n"
-        "  disabled: false\n"
-        "- id: tool-fs-search\n"
-        "  disabled: false\n"
-        "- id: tool-subagent\n"
-        "  disabled: true\n"
-        "- id: llm-pi-ai\n"
-        "  config:\n"
-        "    providers:\n"
-        f"      {provider}:\n"
-        f"        displayName: {provider}\n"
-        "        api: openai-completions\n"
-        f"        baseURL: {base_url}\n"
-        f"        apiKeyEnv: {api_key_env}\n"
-        "        models:\n"
-        f"          - id: {model}\n"
-        "            contextWindow: 262144\n"
-        "- id: agent-default-model\n"
-        "  config:\n"
-        f"    provider: {provider}\n"
-        f"    model: {model}\n"
-    )
     prompt = f"""You are a Diagnostic Subagent (read-only on operator sources) for an Ascend C KernelBench task.
-Your ONLY job is to diagnose the root cause of the current failure with concrete evidence and write `{diag_json}`.
+Diagnose the root cause of the current failure with concrete evidence using only read, find and grep.
 
 Workspace: {task}
-{dev_line}
-Time budget: {timeout_s} seconds (be fast and focused!)
+NPU device: {args.device}
+Time budget: {args.timeout} seconds (be fast and focused!)
 
 Start by reading these lab-sheet artifacts:
 - {out_dir / 'failure-card.md'}
@@ -295,21 +225,9 @@ Troubleshooting reference cards (read only the relevant card if needed):
 - Matmul/HF32/Split-K: {cards_dir / '05_matmul_hf32_fp32_splitk.md'}
 
 Rules (STRICT):
-1. NEVER modify op_host/, op_kernel/, main.py, solution.json, definition.json, or workload.jsonl.
-2. NEVER run `kernel_eval.py full`.
-3. You MAY read source/log/plog files and run fast isolated diagnostic commands via bash:
-   - isolated single-case probe (outputs stage, bad_dims, top_errors, matched_ratio/cap, repeatability with `--repeat 2`, and dedicated plog):
-     `python {HERE / 'fast_iter.py'} run --task {task} --workloads <uuid> --limit 1 --device {device} --timeout 90 --isolate`
-   - on-demand Ascend mssanitizer (memcheck for GM/UB OOB & alignment; synccheck/racecheck for deadlocks/races; initcheck for uninitialized UB/GM reads / NaN):
-     `python {HERE / 'run_sanitizer.py'} --task {task} --uuid <uuid> --tool memcheck|synccheck|racecheck|initcheck --device {device} --timeout 180`
-   - local CANN 8.3.RC1 Knowledge Base lookup (exact local header signatures, error codes, T0/T1 cards, official CANN docs & operator examples — use instead of grepping the whole include tree):
-     `python {HERE / 'query_kb.py'} symbol <StructOrAPI>`
-     `python {HERE / 'query_kb.py'} error <CodeOrMsg>`
-     `python {HERE / 'query_kb.py'} search "<keywords>"`
-     `python {HERE / 'query_kb.py'} example "<op_or_api>"`
-   - tiny vs failing case comparison, or inspecting stderr/plog/source lines.
-4. Separate KNOWN facts, UNKNOWN hypotheses, and REJECTED hypotheses. Do not guess without evidence.
-5. Write valid JSON to `{diag_json}` matching this exact schema:
+1. Compare the operator sources and logs with the recorded probes, sanitizer results and KB hints. Recommend any missing experiment instead of claiming it ran.
+2. Separate KNOWN facts, UNKNOWN hypotheses, and REJECTED hypotheses. Do not guess without evidence.
+3. Return only one JSON object matching this schema. The caller saves the report.
 {{
   "fault_stage": "build|input_gen|reference|candidate_runtime|candidate_shape|candidate_numerical|environment|process",
   "root_cause": "concise root cause with exact file/line/symbol or stage evidence",
@@ -321,41 +239,12 @@ Rules (STRICT):
   "single_next_action": "the single concrete fix or verification step for the main agent",
   "confidence": "high|medium|low"
 }}
-
-Finish as soon as `{diag_json}` is written. Do not ask questions.
 """
-    with tempfile.NamedTemporaryFile("w", suffix=".patch.yml", delete=False, encoding="utf-8") as tmp:
-        tmp.write(patch_text)
-        patch_path = Path(tmp.name)
-
-    env = os.environ.copy()
-    env[api_key_env] = api_key
-    if is_auto_device(device):
-        env.pop("ASCEND_RT_VISIBLE_DEVICES", None)
-    else:
-        env["ASCEND_RT_VISIBLE_DEVICES"] = str(device)
-    env["DSH_PERMISSION_MODE"] = os.environ.get("SEAM_DSH_PERMISSION_MODE", "danger-full-access")
-    env["NO_PROXY"] = "127.0.0.1,localhost,::1"
-    env["no_proxy"] = "127.0.0.1,localhost,::1"
-
-    log_path = out_dir / "diagnose_agent.log"
-    try:
-        rc, out_s, err_s, timed_out = run_with_pg_timeout(
-            [dsh_bin, "--profile", profile, "--patch", str(patch_path), prompt],
-            cwd=task,
-            env=env,
-            timeout=max(30, int(timeout_s)),
-            capture_output=True,
-        )
-        combined = (out_s or "") + ("\n" + err_s if err_s else "")
-        if timed_out:
-            combined += f"\n[diagnose_agent timed out after {timeout_s}s]\n"
-        log_path.write_text(combined, encoding="utf-8")
-    finally:
-        patch_path.unlink(missing_ok=True)
-
-    parsed = _read_json(diag_json)
-    if parsed and parsed.get("root_cause"):
+    parsed = run_readonly_agent("diagnose", task, prompt, args, out_dir / "diagnose_agent.log")
+    if parsed and isinstance(parsed.get("root_cause"), str) and parsed["root_cause"].strip():
+        for field in ("confirmed_evidence", "known", "unknown", "rejected_hypotheses"):
+            if not isinstance(parsed.get(field, []), list):
+                return None
         stage_alias = {
             "E0_build": "build",
             "E1_runtime": "candidate_runtime",
@@ -384,13 +273,9 @@ def main() -> int:
     parser.add_argument("--probe", action="store_true", help="run isolated probe + tiny bisection in explain_failure")
     parser.add_argument("--no-sanitize", action="store_true", help="disable conditional mssanitizer on E1_runtime failures")
     parser.add_argument("--no-notes", action="store_true", help="do not append failure-card to notes.md")
-    parser.add_argument("--no-dsh", action="store_true", help="skip autonomous dsh session and use deterministic report")
+    parser.add_argument("--no-agent", "--no-dsh", action="store_true", help="use the deterministic report only")
     parser.add_argument("--timeout", type=int, default=240)
-    parser.add_argument("--provider", default=os.environ.get("SEAM_PROVIDER", "chuangzhi"))
-    parser.add_argument("--model", default=os.environ.get("SEAM_MODEL", "deepseek-v4-flash-0731"))
-    parser.add_argument("--base-url", default=os.environ.get("SEAM_BASE_URL", "https://apicz.boyuerichdata.com/v1"))
-    parser.add_argument("--api-key-env", default=os.environ.get("SEAM_API_KEY_ENV", "CHUANGZHI_KEY"))
-    parser.add_argument("--profile", default=os.environ.get("SEAM_DSH_PROFILE", "headless"))
+    add_model_arguments(parser)
     args = parser.parse_args()
 
     task = Path(args.task).expanduser().resolve()
@@ -425,20 +310,12 @@ def main() -> int:
     # 2. Run autonomous read-only diagnostic subagent (same model as main agent)
     diag = None
     reverted: list[str] = []
-    if not args.no_dsh:
+    if not args.no_agent:
         snap = _snapshot_protected(task)
-        api_key = _resolve_api_key(args.api_key_env)
-        diag = _run_dsh_diagnostic(
+        diag = _run_pi_diagnostic(
             task=task,
             out_dir=out_dir,
-            device=args.device,
-            timeout_s=args.timeout,
-            provider=args.provider,
-            model=args.model,
-            base_url=args.base_url,
-            api_key_env=args.api_key_env,
-            api_key=api_key,
-            profile=args.profile,
+            args=args,
             fallback_stage=str(fallback_diag.get("fault_stage") or "process"),
         )
         reverted = _enforce_readonly(task, snap)

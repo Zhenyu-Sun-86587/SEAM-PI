@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises'
 import { checkOperatorWorkflow } from './preflight.js'
 import type { Phase, Workflow } from './types.js'
 
-export const compilerVersion = 'seam-static-workflow/1'
+export const compilerVersion = 'seam-static-workflow/2'
 export interface CompiledWorkflow {
   script: string
   workflow: Workflow
@@ -27,14 +27,14 @@ export async function generateWorkflow(definition: Workflow, containerBackend = 
   const names = new Map(all.map((step, index) => [step.id, `step_${index}`]))
   const stages = Object.fromEntries(all.filter(step => !['loop', 'dispatch'].includes(step.type ?? 'llm')).map(step => [step.id, step]))
   const runtime = await readFile(new URL('../dist/compiled-runtime.bundle.js', import.meta.url), 'utf8')
-  const lines = [runtime, `const runtime = SeamCompiledRuntime.createRuntime(args.context, ${json(workflow.globals ?? {})}, args.token, agent, phase, args.outputDir);`, 'const scope = runtime.scope;']
+  const lines = [runtime, `const runtime = SeamCompiledRuntime.createRuntime(args.context, ${json(workflow.globals ?? {})}, rpc, args.outputDir);`, 'const scope = runtime.scope;']
   const sourceMap: CompiledWorkflow['sourceMap'] = []
   const emit = (line: string) => { lines.push(line) }
   const lineCount = () => lines.join('\n').split('\n').length
   const compileStep = (step: Phase, yamlPath: string): void => {
     const startLine = lineCount() + 1
     emit(`async function ${names.get(step.id)}(current) {`)
-    emit(`await runtime.enter(${json(step.id)}, ${json(step.name ?? step.id)}, current);`)
+    emit(`await runtime.checkpoint(${json(step.id)}, current);`)
     emit(`const mapped = runtime.resolve(${json(step.input_mapping ?? {})}, current);`)
     emit('let result;')
     if (step.condition) emit(`if (!await runtime.matches(${json(step.condition)}, current)) result = {status: 'skipped', output: {}}; else {`)

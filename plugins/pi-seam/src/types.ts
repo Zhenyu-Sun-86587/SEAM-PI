@@ -87,8 +87,7 @@ export interface RunSnapshot {
   state: Data
   context: Data
   sessions: Record<string, string>
-  executionEngine?: 'dsh-workflow'
-  dshWorkflowId?: string
+  executionEngine?: 'seam-pi'
   workflowPackageId?: string
   error?: string
 }

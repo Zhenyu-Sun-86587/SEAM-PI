@@ -28,6 +28,8 @@ bash src/scripts/init_seam.sh
 bash src/scripts/run_seam.sh /path/to/project --server_url http://127.0.0.1:4098
 ```
 
+单个 KernelBench 算子请使用 `src/scripts/run_operator.sh`。SEAM 按原有 YAML 调度阶段，Pi 执行模型调用和工具操作。该入口不需要 OpenCode 服务，首次运行请按 [Pi 算子运行说明](plugins/pi-seam/README.md) 安装依赖并构建。
+
 可选实时仪表盘使用 Textual（优先）或 Rich（回退）渲染，先安装依赖：
 
 ```bash

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Timeout / Failure Triage Subagent: decide done, retry_clean_card, resume, retry_api, or stop.
 
-Combines deterministic evidence + real device health probe + optional autonomous dsh
+Combines deterministic evidence + real device health probe + optional autonomous Pi
 triage subagent (using the same model as the main agent) to make scheduling decisions
 for ambiguous timeouts and environment-vs-candidate failures.
 """
@@ -9,21 +9,17 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
-import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
-from npu_pool import run_with_pg_timeout  # noqa: E402
+from pi_readonly_agent import add_model_arguments, run_readonly_agent  # noqa: E402
 
-CONFIG_FALLBACK = Path("/home/yiding/seam/.opencode/opencode.jsonc")
 API_MARKERS = ("transport", "connection error", "stream idle", "request timed out", "rate_limit", "429", "connection reset", "bad gateway")
 ENV_MARKERS = ("device fault", "rtstreamsynchronizewithtimeout", "suspect remote error", "dcmi module initialize failed", "get device count of npu failed")
 ALLOWED_DECISIONS = {"done", "retry_clean_card", "resume", "retry_api", "stop"}
@@ -69,18 +65,6 @@ def load_jsonl(path: Path) -> list[dict]:
 def last_jsonl(path: Path) -> dict:
     items = load_jsonl(path)
     return items[-1] if items else {}
-
-
-def _resolve_api_key(api_key_env: str) -> str:
-    key = os.environ.get(api_key_env, "") or os.environ.get("CHUANGZHI_KEY", "")
-    if not key and CONFIG_FALLBACK.is_file():
-        text = CONFIG_FALLBACK.read_text(encoding="utf-8", errors="replace")
-        idx = text.find('"chuangzhi"')
-        if idx >= 0:
-            m = re.search(r'"apiKey"\s*:\s*"([^"]+)"', text[idx:])
-            if m:
-                key = m.group(1)
-    return key
 
 
 def _probe_card(card: int) -> dict:
@@ -166,10 +150,12 @@ def collect_evidence(task: Path, device: int | None = None, probe: bool = False)
     if log_path.is_file():
         raw = log_path.read_text(encoding="utf-8", errors="replace")
         log_tail = raw[-8192:].lower()
-    dsh_last_path = task.parent / "dsh-last.log"
-    dsh_tail = ""
-    if dsh_last_path.is_file():
-        dsh_tail = dsh_last_path.read_text(encoding="utf-8", errors="replace")[-8192:].lower()
+    agent_last_path = task.parent / "agent-last.log"
+    if not agent_last_path.is_file() and "agent_api_error" not in run:
+        agent_last_path = task.parent / "dsh-last.log"  # Historical workspace.
+    agent_tail = ""
+    if agent_last_path.is_file():
+        agent_tail = agent_last_path.read_text(encoding="utf-8", errors="replace")[-8192:].lower()
 
     notes = task / "notes.md"
     checkpoints_dir = task / "checkpoints"
@@ -179,7 +165,7 @@ def collect_evidence(task: Path, device: int | None = None, probe: bool = False)
 
     return {
         "agent_exit": run.get("agent_exit"),
-        "dsh_api_error": bool(run.get("dsh_api_error")),
+        "agent_api_error": bool(run.get("agent_api_error", run.get("dsh_api_error"))),
         "duration_s": run.get("agent_duration_s"),
         "build_gate": run.get("build_gate"),
         "full_exit": run.get("full_exit"),
@@ -206,7 +192,7 @@ def collect_evidence(task: Path, device: int | None = None, probe: bool = False)
         "recent_activity": _recent_source_activity(task),
         "trajectory": _feedback_trajectory(task),
         "_log_tail": log_tail,
-        "_dsh_tail": dsh_tail,
+        "_agent_tail": agent_tail,
     }
 
 
@@ -236,7 +222,7 @@ def deterministic_triage(ev: dict) -> dict:
         }
 
     log_tail = str(ev.get("_log_tail") or "")
-    dsh_tail = str(ev.get("_dsh_tail") or "")
+    agent_tail = str(ev.get("_agent_tail", ev.get("_dsh_tail")) or "")
     agent_exit = ev.get("agent_exit")
     statuses = ev.get("statuses") or {}
     card_healthy = (ev.get("card_probe") or {}).get("healthy")
@@ -272,8 +258,8 @@ def deterministic_triage(ev: dict) -> dict:
             "resume_goal": "",
         }
 
-    api_source = dsh_tail if dsh_tail else log_tail
-    api_hit = bool(ev.get("dsh_api_error")) or (
+    api_source = agent_tail or log_tail
+    api_hit = bool(ev.get("agent_api_error", ev.get("dsh_api_error"))) or (
         agent_exit not in (0, 124, None)
         and any(marker in api_source for marker in API_MARKERS)
     )
@@ -392,64 +378,13 @@ def _enforce_readonly(task: Path, snap: dict[Path, bytes]) -> list[str]:
     return reverted
 
 
-def _run_dsh_triage(
+def _run_pi_triage(
     task: Path,
-    output_path: Path,
     baseline: dict,
     ev_public: dict,
     device: int | None,
-    clean_card: int | None,
-    timeout_s: int,
-    provider: str,
-    model: str,
-    base_url: str,
-    api_key_env: str,
-    api_key: str,
-    profile: str,
+    args: argparse.Namespace,
 ) -> dict | None:
-    dsh_bin = shutil.which("dsh")
-    if not dsh_bin or not api_key:
-        return None
-
-    agent_out = task / "triage_agent_out.json"
-    if agent_out.exists():
-        agent_out.unlink()
-
-    bash_max_ms = max(300000, int(timeout_s) * 1000)
-    patch_text = (
-        "- id: tool-bash\n"
-        "  disabled: false\n"
-        "- id: bash-sandbox\n"
-        "  config:\n"
-        "    timeoutMs: 120000\n"
-        f"    maxTimeoutMs: {bash_max_ms}\n"
-        "- id: tool-fs\n"
-        "  disabled: false\n"
-        "- id: tool-fs-search\n"
-        "  disabled: false\n"
-        "- id: tool-subagent\n"
-        "  disabled: true\n"
-        "- id: llm-pi-ai\n"
-        "  config:\n"
-        "    providers:\n"
-        f"      {provider}:\n"
-        f"        displayName: {provider}\n"
-        "        api: openai-completions\n"
-        f"        baseURL: {base_url}\n"
-        f"        apiKeyEnv: {api_key_env}\n"
-        "        models:\n"
-        f"          - id: {model}\n"
-        "            contextWindow: 262144\n"
-        "- id: agent-default-model\n"
-        "  config:\n"
-        f"    provider: {provider}\n"
-        f"    model: {model}\n"
-    )
-    clean_hint = (
-        f"Spare clean card available for 1-case reproduction check: --device {clean_card}\n"
-        if clean_card is not None
-        else "No spare clean card provided; use device_probe.py on the current card if needed.\n"
-    )
     prompt = f"""You are a Timeout & Failure Triage Subagent.
 Your job is to inspect this finished/timed-out workspace and make an evidence-based scheduling decision:
 whether to switch to a clean card (`retry_clean_card`), add budget & resume in the same workspace (`resume`),
@@ -457,22 +392,23 @@ retry after API outage (`retry_api`), or stop cutting losses (`stop`).
 
 Workspace: {task}
 Current device: {device if device is not None else 'unknown'}
-{clean_hint}
+Spare card for a future retry: {args.clean_card if args.clean_card is not None else 'none provided'}
+
 Deterministic baseline evidence:
 ```json
 {json.dumps({"baseline": baseline, "evidence": ev_public}, ensure_ascii=False, indent=2)[:5000]}
 ```
 
 Rules (STRICT):
-1. NEVER edit any operator source files (op_host/, op_kernel/, main.py, solution.json, definition.json, workload.jsonl).
-2. You MAY inspect `notes.md`, `feedback.jsonl`, `analysis/diagnosis.md`, `analysis/failure-card.md`, `replay.json`, `checkpoints/`, and run `python {HERE / 'device_probe.py'} --card <id> --retries 1` (or 1-UUID isolated `fast_iter.py` on a clean card if provided).
+1. Use only read, find and grep to inspect `notes.md`, `feedback.jsonl`, `analysis/diagnosis.md`, `analysis/failure-card.md`, `replay.json` and `checkpoints/`.
+2. Use the recorded card_probe and evaluation results. Treat missing checks as unknown.
 3. Decide carefully:
    - If `diagnosis_fault_stage` is `reference` (and the card is not unhealthy) -> `stop` (NEVER `retry_clean_card`).
    - If the task is spinning with no real progress and no promising trajectory -> `stop`.
    - If device/stream is wedged or clean card passes where original card failed -> `retry_clean_card` (ONLY for device/environment faults, NEVER for `candidate_*` or `reference`).
    - If progress is real (e.g. partial pass / close to closing / clear diagnosed candidate bug) -> `resume` with `extra_budget_s` (3600 or 7200) and a sharp one-sentence `resume_goal`.
    - If exit was caused by API transport/429 outage -> `retry_api`.
-4. Write valid JSON to `{agent_out}`:
+4. Return only one JSON object matching this schema. The caller saves the report.
 {{
   "decision": "retry_clean_card|resume|retry_api|stop",
   "reason": "concrete reason citing observed evidence",
@@ -481,39 +417,12 @@ Rules (STRICT):
   "checks_performed": ["..."]
 }}
 
-Finish quickly (budget {timeout_s}s). Do not ask questions.
+Finish quickly (budget {args.timeout}s). Do not ask questions.
 """
-    with tempfile.NamedTemporaryFile("w", suffix=".patch.yml", delete=False, encoding="utf-8") as tmp:
-        tmp.write(patch_text)
-        patch_path = Path(tmp.name)
-
-    env = os.environ.copy()
-    env[api_key_env] = api_key
-    if device is not None:
-        env["ASCEND_RT_VISIBLE_DEVICES"] = str(device)
-    env["DSH_PERMISSION_MODE"] = os.environ.get("SEAM_DSH_PERMISSION_MODE", "danger-full-access")
-    env["NO_PROXY"] = "127.0.0.1,localhost,::1"
-    env["no_proxy"] = "127.0.0.1,localhost,::1"
-
-    log_path = task / "triage_agent.log"
-    try:
-        rc, out_s, err_s, timed_out = run_with_pg_timeout(
-            [dsh_bin, "--profile", profile, "--patch", str(patch_path), prompt],
-            cwd=task,
-            env=env,
-            timeout=max(30, int(timeout_s)),
-            capture_output=True,
-        )
-        combined = (out_s or "") + ("\n" + err_s if err_s else "")
-        if timed_out:
-            combined += f"\n[triage_agent timed out after {timeout_s}s]\n"
-        log_path.write_text(combined, encoding="utf-8")
-    finally:
-        patch_path.unlink(missing_ok=True)
-
-    parsed = read_json(agent_out)
-    agent_out.unlink(missing_ok=True)
-    if parsed and parsed.get("decision") in ALLOWED_LLM_DECISIONS:
+    parsed = run_readonly_agent("triage", task, prompt, args, task / "triage_agent.log")
+    if parsed and isinstance(parsed.get("decision"), str) and parsed["decision"] in ALLOWED_LLM_DECISIONS:
+        if not isinstance(parsed.get("checks_performed", []), list):
+            return None
         dec = parsed["decision"]
         return {
             "decision": dec,
@@ -532,15 +441,11 @@ def main() -> int:
     parser.add_argument("--task", required=True)
     parser.add_argument("--output", default="")
     parser.add_argument("--device", default="", help="NPU device id or 'auto' (pool mode skips single-card probe)")
-    parser.add_argument("--clean-card", type=int, default=None, help="optional spare card id for clean-card check")
+    parser.add_argument("--clean-card", type=int, default=None, help="optional spare card id for a clean-card retry")
     parser.add_argument("--probe", action="store_true", help="probe device health with device_probe.py")
-    parser.add_argument("--use-agent", action="store_true", help="invoke autonomous dsh triage subagent on ambiguous failures")
+    parser.add_argument("--use-agent", action="store_true", help="invoke autonomous Pi triage subagent on ambiguous failures")
     parser.add_argument("--timeout", type=int, default=120)
-    parser.add_argument("--provider", default=os.environ.get("SEAM_PROVIDER", "chuangzhi"))
-    parser.add_argument("--model", default=os.environ.get("SEAM_MODEL", "deepseek-v4-flash-0731"))
-    parser.add_argument("--base-url", default=os.environ.get("SEAM_BASE_URL", "https://apicz.boyuerichdata.com/v1"))
-    parser.add_argument("--api-key-env", default=os.environ.get("SEAM_API_KEY_ENV", "CHUANGZHI_KEY"))
-    parser.add_argument("--profile", default=os.environ.get("SEAM_DSH_PROFILE", "headless"))
+    add_model_arguments(parser)
     args = parser.parse_args()
 
     parsed_device: int | None = None
@@ -564,21 +469,12 @@ def main() -> int:
     # Only invoke autonomous LLM triage subagent when requested AND outcome is non-trivial
     if args.use_agent and baseline["decision"] != "done" and ev.get("reference_audit_status") != "all_failed":
         snap = _snapshot_protected(task)
-        api_key = _resolve_api_key(args.api_key_env)
-        agent_res = _run_dsh_triage(
+        agent_res = _run_pi_triage(
             task=task,
-            output_path=output,
             baseline=baseline,
             ev_public=ev_public,
             device=parsed_device,
-            clean_card=args.clean_card,
-            timeout_s=args.timeout,
-            provider=args.provider,
-            model=args.model,
-            base_url=args.base_url,
-            api_key_env=args.api_key_env,
-            api_key=api_key,
-            profile=args.profile,
+            args=args,
         )
         reverted = _enforce_readonly(task, snap)
         if agent_res is not None:

@@ -32,7 +32,7 @@ test('shell phase captures output, environment and nonzero exit without collapsi
 })
 
 test('shell phase decodes UTF-8 split across process chunks', async () => {
-  const result = await runShell("printf '\\xe7'; sleep 0.02; printf '\\xae\\x97\\xe5\\xad\\x90'", { cwd: process.cwd(), signal: new AbortController().signal })
+  const result = await runShell("printf '\\347'; sleep 0.02; printf '\\256\\227\\345\\255\\220'", { cwd: process.cwd(), signal: new AbortController().signal })
   assert.equal(result.stdout, '算子')
 })
 

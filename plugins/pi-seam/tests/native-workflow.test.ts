@@ -3,80 +3,63 @@ import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { Context } from '@deepseek-ai/cordis'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
-import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
-import AgentRegistry from '@deepseek-ai/dsh-agent'
-import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import LlmRuntime from '@deepseek-ai/dsh-llm'
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime from '@deepseek-ai/dsh-tools'
-import SubagentRuntime from '@deepseek-ai/dsh-subagent'
-import WorkerThreadWorkflowEngine from '@deepseek-ai/dsh-workflow-worker-thread'
+import { threadId } from 'node:worker_threads'
 import { parse } from 'yaml'
 import { WorkflowEngine, type EngineOptions } from '../src/engine.js'
 import { NativeWorkflow } from '../src/native-workflow.js'
-import { WorkflowTransport } from '../src/workflow-transport.js'
-import { compileWorkflow } from '../src/workflow-compiler.js'
+import { compileWorkflow, generateWorkflow } from '../src/workflow-compiler.js'
 import { checkOperatorWorkflow } from '../src/preflight.js'
 import { RunStore } from '../src/store.js'
-import type { Data, Execution, Handler, Result, Runtime, Workflow } from '../src/types.js'
+import type { Data, Handler, Result, Runtime, Workflow } from '../src/types.js'
 
 const success = (output: Data = {}): Result => ({ status: 'success', output })
 const normalize = (value: unknown) => JSON.parse(JSON.stringify(value))
 
-async function host(context: { after(callback: () => Promise<void>): void }) {
+async function workspace(context: { after(callback: () => Promise<void>): void }) {
   const root = await mkdtemp(join(tmpdir(), 'seam-native-'))
   context.after(() => rm(root, { recursive: true, force: true }))
-  const ctx = new Context()
-  await ctx.plugin(LlmRuntime)
-  await ctx.plugin(SessionStore)
-  await ctx.plugin(SessionProjectionRegistry)
-  await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
-  await ctx.plugin(AgentRegistry)
-  await ctx.plugin(AgentLoop, { agents: [] })
-  await ctx.plugin(SubagentRuntime)
-  await ctx.plugin(WorkerThreadWorkflowEngine, { disposeGraceMs: 50 })
-  const transport = new WorkflowTransport()
-  ctx.subagents.registerProvider(transport)
-  const parent = await ctx.agents.create({ sessionId: SessionId('native-parent'), meta: { cwd: root } })
-  context.after(() => ctx.fiber.dispose())
-  return { root, ctx, transport, parent: parent.agent }
+  return root
 }
 
-async function compare(context: { after(callback: () => Promise<void>): void }, workflow: Workflow, execute: Handler, globals: Data = {}) {
-  const { root, ctx, transport, parent } = await host(context)
+async function evidence(store: RunStore, name: string) {
+  const file = (await readdir(store.directory)).find(file => file.endsWith(`-${name}.json`))
+  assert.ok(file, `Missing ${name} evidence`)
+  return JSON.parse(await readFile(join(store.directory, file), 'utf8'))
+}
+
+async function compare(context: { after(callback: () => Promise<void>): void }, workflow: Workflow, execute: Handler, globals: Data = {}, validate?: EngineOptions['validate']) {
+  const root = await workspace(context)
   const make = (runId: string) => {
     const calls: string[] = []
     let disposed = 0
     const handler: Handler = async execution => { calls.push(execution.phase.id); return execute(execution) }
     const runtime: Runtime = { execute: handler, sessions: () => ({}), dispose: async () => { disposed++ } }
-    const options: EngineOptions = { workflow, runtime, handlers: { builtin: handler }, store: new RunStore(join(root, 'runs'), runId), workspace: root, context: globals, defaultTimeoutSeconds: 2 }
+    const options: EngineOptions = { workflow, runtime, validate, handlers: { builtin: handler }, store: new RunStore(join(root, 'runs'), runId), workspace: root, context: globals, defaultTimeoutSeconds: 2 }
     return { options, calls, disposed: () => disposed }
   }
   const legacy = make('legacy')
   const native = make('native')
-  const events: string[] = []
-  ctx.on('workflow/phase', (_info, title) => { events.push(title) })
   const before = await new WorkflowEngine(legacy.options).run()
-  const after = await new NativeWorkflow(native.options, ctx.workflowEngine, transport, parent).run()
+  const after = await new NativeWorkflow(native.options).run()
   assert.equal(after.status, before.status, JSON.stringify(after))
   assert.equal(after.terminal, before.terminal)
   assert.deepEqual(normalize(after.state), normalize(before.state))
   assert.deepEqual(native.calls, legacy.calls)
   assert.equal(native.disposed(), 1)
-  assert.ok(events.length)
-  const artifacts = await readdir(native.options.store.directory)
-  assert.ok(artifacts.some(name => name.endsWith('-dsh-script.json')))
-  const resultName = artifacts.find(name => name.endsWith('-dsh-result.json'))!
-  const result = JSON.parse(await readFile(join(native.options.store.directory, resultName), 'utf8'))
+  assert.equal(after.executionEngine, 'seam-pi')
+  assert.equal(after.currentPhase, before.currentPhase)
+  const { store } = native.options
+  assert.deepEqual(await store.read(), normalize(after))
+  assert.equal((await evidence(store, 'workflow-script')).engine, 'seam-pi')
+  assert.equal((await evidence(store, 'workflow-run')).runId, after.runId)
+  const result = await evidence(store, 'workflow-result')
   assert.equal(result.stopReason, 'completed')
-  assert.ok(result.agentsStarted > native.calls.length)
+  assert.ok(result.threadId > 0 && result.threadId !== threadId)
+  assert.ok(result.operations > native.calls.length)
   return { before, after, native, root }
 }
 
-test('real KernelBench YAML executes two repair rounds inside dsh with legacy-equivalent state', async context => {
+test('real KernelBench YAML executes two repair rounds in a Node worker with legacy-equivalent state', async context => {
   const workflow = parse(await readFile(new URL('../../../src/workflows/npu_kernelbench_custom_op.yaml', import.meta.url), 'utf8')) as Workflow
   await compare(context, workflow, async execution => {
     switch (execution.phase.operation) {
@@ -93,16 +76,29 @@ test('real KernelBench YAML executes two repair rounds inside dsh with legacy-eq
   }, { OPERATOR_TASK_DIR: '/task', KERNELBENCH_ROOT: '/kernelbench' })
 })
 
-test('dsh stops on structured stagnation and preserves the same loop history', async context => {
+test('native worker stops on structured stagnation and preserves the same loop history', async context => {
   const workflow: Workflow = { name: 'stagnation', version: 1, terminals: { complete: '', failed: '' }, phases: [{ id: 'repair', type: 'loop', sub_workflow: 'repair', transitions: { on_success: 'complete', on_stagnation: 'failed' } }], sub_workflows: { repair: { max_iterations: 8, stagnation_threshold: 2, phases: [{ id: 'evaluate_operator', type: 'builtin', operation: 'operator_kernelbench_eval' }] } } }
   await compare(context, workflow, async () => success({ operator_passed: false, operation: 'operator_kernelbench_eval', error: 'unchanged evidence' }))
 })
 
-test('dsh dispatch, conditions, failure terminal and aliases match the old scheduler', async context => {
+test('native dispatch, conditions, failure terminal and aliases match the old scheduler', async context => {
   const workflow: Workflow = { name: 'dispatch', version: 1, terminals: { blocked: '' }, phases: [{ id: 'choose', type: 'dispatch', route_field: '${context.ROLE}', routes: { fixer: 'fix' } }, { id: 'skip', type: 'builtin', operation: 'operator_trace_summary' }, { id: 'fix', type: 'builtin', operation: 'operator_trace_summary', output_as: 'fixed', transitions: { on_failure: 'blocked' } }] }
   const result = await compare(context, workflow, async () => ({ status: 'failure', output: { error: 'fixture' } }), { ROLE: 'fixer' })
   assert.equal(result.after.status, 'blocked')
   assert.deepEqual(result.native.calls, ['fix'])
+})
+
+test('the worker routes on the corrected host validation result and preserves retry evidence', async context => {
+  const workflow: Workflow = { name: 'validation', version: 1, agents: { analyst: {} }, phases: [
+    { id: 'check', agent: 'analyst', validator: 'operator_analysis' },
+    { id: 'repair', type: 'builtin', operation: 'operator_trace_summary', condition: '${check.needs_repair}' },
+  ] }
+  const { native, after } = await compare(context, workflow, async execution => success({ needs_repair: !execution.correction }), {},
+    async (_, result) => result.output.needs_repair ? { status: 'failure', output: { validation_errors: ['retry'] } } : result)
+  assert.equal(after.status, 'complete')
+  assert.deepEqual(native.calls, ['check', 'check'])
+  assert.equal((after.state.repair as Data).framework_execution_status, 'skipped')
+  assert.equal((await evidence(native.options.store, 'check-validation-retry')).attempt, 1)
 })
 
 test('fixed compiler rejects unsupported policies and duplicate RPC phase identities', async () => {
@@ -128,19 +124,18 @@ test('native worker maps complete state and preserves scalar input types without
 })
 
 test('native lifecycle hooks persist startup state and write final summary without changing routing', async context => {
-  const { root, ctx, transport, parent } = await host(context)
+  const root = await workspace(context)
   const store = new RunStore(root, 'hooks')
   const workflow: Workflow = { name: 'hooks', version: 1, hooks: { workflow_start: [{ operation: 'noop', save_as: 'startup' }], workflow_end: [{ operation: 'write_summary', critical: true }] }, phases: [{ id: 'done', type: 'builtin', operation: 'operator_trace_summary' }] }
   const runtime: Runtime = { execute: async () => success(), sessions: () => ({}), dispose: async () => {} }
   const runner = new NativeWorkflow({ workflow, runtime, handlers: { builtin: async execution => {
     assert.ok((execution.scope.state.hooks as Data).workflow_start)
     return success({ checked: true })
-  } }, store, workspace: root, context: {}, defaultTimeoutSeconds: 2 }, ctx.workflowEngine, transport, parent)
+  } }, store, workspace: root, context: {}, defaultTimeoutSeconds: 2 })
   const result = await runner.run()
   assert.equal(result.status, 'complete', JSON.stringify(result))
   assert.equal(result.currentPhase, 'done')
-  assert.equal(result.executionEngine, 'dsh-workflow')
-  assert.ok(result.dshWorkflowId)
+  assert.equal(result.executionEngine, 'seam-pi')
   assert.ok((result.state.hooks as Data).workflow_start)
   assert.ok((result.state.hooks as Data).workflow_end)
   const summary = JSON.parse(await readFile(join(store.directory, 'summary.json'), 'utf8'))
@@ -148,7 +143,7 @@ test('native lifecycle hooks persist startup state and write final summary witho
   assert.equal(summary.state.done.checked, true)
 })
 
-test('dsh reaches max iterations without inventing a successful terminal', async context => {
+test('native worker reaches max iterations without inventing a successful terminal', async context => {
   const workflow: Workflow = { name: 'limit', version: 1, terminals: { complete: '', failed: '' }, phases: [{ id: 'repair', type: 'loop', input_mapping: { OPERATOR_TASK_DIR: '/task' }, sub_workflow: 'repair', transitions: { on_success: 'complete', on_failure: 'failed' } }], sub_workflows: { repair: { max_iterations: 2, stagnation_threshold: 9, phases: [{ id: 'evaluate_operator', type: 'builtin', operation: 'operator_kernelbench_eval' }] } } }
   const result = await compare(context, workflow, async execution => success({ operator_passed: false, error: `round ${execution.scope.loop_state.iteration}` }))
   assert.equal(result.after.status, 'failed')
@@ -179,17 +174,17 @@ test('native loop routes environment repair without invoking the code fixer', as
 })
 
 test('critical native end hook cannot leave an otherwise complete run successful', async context => {
-  const { root, ctx, transport, parent } = await host(context)
+  const root = await workspace(context)
   const runtime: Runtime = { execute: async () => success(), sessions: () => ({}), dispose: async () => {} }
   const workflow: Workflow = { name: 'critical', version: 1, hooks: { workflow_end: [{ operation: 'snapshot_project', params: { project_dir: join(root, 'missing') }, critical: true }] }, phases: [{ id: 'done', type: 'builtin', operation: 'operator_trace_summary' }] }
-  const runner = new NativeWorkflow({ workflow, runtime, handlers: { builtin: async () => success() }, store: new RunStore(root, 'critical'), workspace: root, context: {}, defaultTimeoutSeconds: 2 }, ctx.workflowEngine, transport, parent)
+  const runner = new NativeWorkflow({ workflow, runtime, handlers: { builtin: async () => success() }, store: new RunStore(root, 'critical'), workspace: root, context: {}, defaultTimeoutSeconds: 2 })
   const result = await runner.run()
   assert.equal(result.status, 'failed')
   assert.match(result.error ?? '', /Critical workflow_end hook failed/)
 })
 
 test('native phase timeout cancels domain work and returns only after cleanup', async context => {
-  const { root, ctx, transport, parent } = await host(context)
+  const root = await workspace(context)
   let cleaned = false
   const workflow: Workflow = { name: 'deadline', version: 1, phases: [{ id: 'wait', type: 'builtin', operation: 'operator_trace_summary', timeout: 0.02 }] }
   const runtime: Runtime = { execute: async () => success(), sessions: () => ({}), dispose: async () => {} }
@@ -197,15 +192,15 @@ test('native phase timeout cancels domain work and returns only after cleanup', 
     await new Promise<void>((_resolve, reject) => execution.signal.addEventListener('abort', () => { setTimeout(() => { cleaned = true; reject(execution.signal.reason) }, 30) }, { once: true }))
     return success()
   }
-  const runner = new NativeWorkflow({ workflow, runtime, handlers: { builtin: execute }, store: new RunStore(root, 'timeout'), workspace: root, context: {}, defaultTimeoutSeconds: 2 }, ctx.workflowEngine, transport, parent)
+  const runner = new NativeWorkflow({ workflow, runtime, handlers: { builtin: execute }, store: new RunStore(root, 'timeout'), workspace: root, context: {}, defaultTimeoutSeconds: 2 })
   const result = await runner.run()
   assert.equal(result.status, 'failed', JSON.stringify(result))
   assert.equal((result.state.wait as Data).failure_kind, 'phase_timeout')
   assert.equal(cleaned, true)
 })
 
-test('workflow cancellation drains operations past the dsh worker grace before releasing its store', async context => {
-  const { root, ctx, transport, parent } = await host(context)
+test('workflow cancellation drains host operations before disposing the runtime and releasing the store', async context => {
+  const root = await workspace(context)
   let entered!: () => void
   const ready = new Promise<void>(resolve => { entered = resolve })
   let cleaned = false
@@ -214,25 +209,59 @@ test('workflow cancellation drains operations past the dsh worker grace before r
     await new Promise<void>((_resolve, reject) => execution.signal.addEventListener('abort', () => { setTimeout(() => { cleaned = true; reject(execution.signal.reason) }, 150) }, { once: true }))
     return success()
   }
-  const runtime: Runtime = { execute, sessions: () => ({}), dispose: async () => {} }
+  const runtime: Runtime = { execute, sessions: () => ({}), dispose: async () => { assert.ok(cleaned) } }
   const store = new RunStore(root, 'cancel')
   const workflow: Workflow = { name: 'cancel', version: 1, phases: [{ id: 'wait', type: 'builtin', operation: 'operator_trace_summary' }] }
-  const runner = new NativeWorkflow({ workflow, runtime, handlers: { builtin: execute }, store, workspace: root, context: {}, defaultTimeoutSeconds: 2 }, ctx.workflowEngine, transport, parent)
+  const runner = new NativeWorkflow({ workflow, runtime, handlers: { builtin: execute }, store, workspace: root, context: {}, defaultTimeoutSeconds: 2 })
   const done = runner.run()
   await ready
+  assert.equal(runner.status()?.currentPhase, 'wait')
   runner.cancel()
   const result = await done
   assert.equal(result.status, 'cancelled', JSON.stringify(result))
+  assert.equal((await evidence(store, 'workflow-result')).stopReason, 'cancelled')
   assert.equal(cleaned, true)
   assert.ok(!(await readdir(store.directory)).includes('lock'))
 })
 
-test('operation capabilities reject other parents and expired routes', async context => {
-  const { ctx, transport, parent } = await host(context)
-  const binding = transport.bind(parent, async () => ({}))
-  const request = { prompt: [{ type: 'text' as const, text: JSON.stringify({ version: 1, token: binding.token, action: 'checkpoint' }) }], parent, signal: new AbortController().signal, descriptor: { version: 1 as const, mode: 'one-shot' as const, provider: transport.name } }
-  await assert.rejects(transport.start({ ...request, parent: {} as typeof parent }), /capability/)
-  await binding.release()
-  await assert.rejects(transport.start(request), /capability/)
-  assert.equal(ctx.subagents.getProvider(transport.name), transport)
+test('concurrent runs execute the supplied package in separate workers with private host operations', async context => {
+  const root = await workspace(context)
+  const workflow: Workflow = { name: 'shared', version: 1, phases: [{ id: 'read', type: 'builtin', operation: 'operator_trace_summary', input_mapping: { owner: '${context.owner}' } }] }
+  const bundle = { ...await generateWorkflow(workflow), id: 'shared-package' }
+  bundle.script = `if (typeof process !== 'undefined' || typeof require !== 'undefined') throw new Error('Unexpected Node globals');
+    args.context.owner += ':compiled';\n${bundle.script}`
+  const run = async (runId: string) => {
+    const store = new RunStore(root, runId)
+    const execute: Handler = async execution => success({ host: runId, runId: execution.runId, owner: execution.input.owner })
+    const runtime: Runtime = { execute, sessions: () => ({ role: runId }), dispose: async () => {} }
+    const runner = new NativeWorkflow({ workflow, runtime, handlers: { builtin: execute }, store, workspace: root, context: { owner: runId }, defaultTimeoutSeconds: 2 }, bundle)
+    const result = await runner.run()
+    assert.equal(result.status, 'complete', JSON.stringify(result))
+    assert.equal(result.workflowPackageId, bundle.id)
+    assert.equal(result.sessions.role, runId)
+    assert.equal(result.context.owner, runId)
+    assert.deepEqual(result.state.read, { host: runId, runId, owner: `${runId}:compiled`, framework_execution_status: 'success' })
+    assert.equal((await evidence(store, 'workflow-script')).script, bundle.script)
+    return (await evidence(store, 'workflow-result')).threadId
+  }
+  const [first, second] = await Promise.all([run('first'), run('second')])
+  assert.notEqual(first, second)
+})
+
+test('invalid worker operations fail without executing a host phase or retaining its store', async context => {
+  const root = await workspace(context)
+  const workflow: Workflow = { name: 'invalid', version: 1, phases: [{ id: 'known', type: 'builtin', operation: 'operator_trace_summary' }] }
+  const bundle = await generateWorkflow(workflow)
+  bundle.script = `await rpc({ action: 'step', phaseId: 'unknown', scope: {}, input: {} })`
+  let calls = 0
+  const execute: Handler = async () => { calls++; return success() }
+  const runtime: Runtime = { execute, sessions: () => ({}), dispose: async () => {} }
+  const store = new RunStore(root, 'unknown')
+  const runner = new NativeWorkflow({ workflow, runtime, handlers: { builtin: execute }, store, workspace: root, context: {}, defaultTimeoutSeconds: 2 }, bundle)
+  const result = await runner.run()
+  assert.equal(result.status, 'failed')
+  assert.match(result.error ?? '', /Unknown leaf phase/)
+  assert.equal(calls, 0)
+  assert.equal((await evidence(store, 'workflow-result')).stopReason, 'failed')
+  assert.ok(!(await readdir(store.directory)).includes('lock'))
 })

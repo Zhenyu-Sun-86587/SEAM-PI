@@ -17,7 +17,7 @@ export const supportedValidators = new Set([
 export class DomainBridge {
   constructor(private readonly options: { repository: string; python: string; outputDir: string; maxPromptBytes: number; agentSkills?: Record<string, Data> }) {}
   private async call(action: string, execution: Execution, extra: Data = {}): Promise<Data> {
-    const output = await runProcess(this.options.python, [join(this.options.repository, 'plugins/dsh-seam/python/bridge.py')], {
+    const output = await runProcess(this.options.python, [join(this.options.repository, 'plugins/pi-seam/python/bridge.py')], {
       cwd: execution.workspace, signal: execution.signal,
       maxBytes: 128 * 1024 * 1024,
       input: { action, execution: { ...execution, signal: undefined }, output_dir: this.options.outputDir, max_prompt_bytes: this.options.maxPromptBytes, ...extra },

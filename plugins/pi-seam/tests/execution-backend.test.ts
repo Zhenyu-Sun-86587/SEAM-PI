@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { ContainerExecutionBackend, LocalExecutionBackend, type BackendCommandResult } from '../src/execution-backend.js'
-import { createContainerBashTool } from '../src/container-tool.js'
+import { createFauxCore } from '@earendil-works/pi-ai'
+import { createPiAgent } from '../src/pi-agent.js'
 
 const success = (stdout = ''): BackendCommandResult => ({ exit_code: 0, stdout, stderr: '', duration: 0 })
 
@@ -69,13 +70,12 @@ test('scoped bash tool dispatches through the shared container backend', async (
     if (args[1] === 'exec') return success('from-container')
     throw new Error(`Unexpected runtime call: ${args.join(' ')}`)
   })
-  const tool = createContainerBashTool(backend, '/tmp/workspace')
-  const output = await tool.execute({ command: 'pwd', description: 'Show current directory', workdir: 'subdir' }, {
-    signal: new AbortController().signal,
-    agent: { session: { header: { cwd: '/tmp/workspace' } } },
-  } as never) as { exitCode: number | null; stdout: { text: string } }
-  assert.equal(output.exitCode, 0)
-  assert.equal(output.stdout.text, 'from-container')
+  const faux = createFauxCore({})
+  const agent = createPiAgent({ model: faux.getModel(), streamFn: faux.streamSimple }, '/tmp/workspace', ['bash'], { containerBackend: backend })
+  assert.deepEqual(agent.state.tools.map(tool => tool.name), ['bash'])
+  const output = await agent.state.tools[0]!.execute('probe', { command: 'pwd', workdir: 'subdir' })
+  assert.equal(output.details.exitCode, 0)
+  assert.deepEqual(output.content, [{ type: 'text', text: 'Exit code: 0\nfrom-container' }])
   assert.ok(calls.some(args => args.includes('/workspace/subdir')))
 })
 

@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from textwrap import dedent
 
 import pytest
 
@@ -24,6 +25,44 @@ def _load_script(name: str):
     sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
+
+
+def _pi_env(tmp_path: Path, behavior: str) -> dict[str, str]:
+    """Replace node at the process boundary, including retries and read-only modes."""
+    fake_bin = tmp_path / "fakebin"
+    fake_bin.mkdir()
+    node = fake_bin / "node"
+    node.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\nfrom pathlib import Path\n"
+        "entry, mode, filename = sys.argv[1:]\n"
+        f"assert entry == {str(REPO_ROOT / 'plugins/pi-seam/dist/agent.js')!r}\n"
+        "assert Path.cwd().name == 'workspace' and Path('definition.json').is_file()\n"
+        "prompt = Path(filename).read_text()\n"
+        "env = os.environ\n"
+        "assert prompt and env[env['SEAM_API_KEY_ENV']] == 'dummy-key'\n"
+        "assert 'dummy-key' not in prompt and 'dummy-key' not in ' '.join(sys.argv)\n"
+        "calls = Path(__file__).parent.parent / 'pi-calls.log'\n"
+        "with calls.open('a') as log: print(mode, filename, file=log)\n"
+        "n = len(calls.read_text().splitlines())\n"
+        + dedent(behavior), encoding="utf-8",
+    )
+    node.chmod(0o755)
+    timeout = fake_bin / "timeout"
+    timeout.write_text('#!/usr/bin/env bash\nwhile [[ "$1" == -* ]]; do shift; done\nshift\nexec "$@"\n')
+    timeout.chmod(0o755)
+    return {
+        **os.environ,
+        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+        "CHUANGZHI_KEY": "dummy-key",
+        "SEAM_API_KEY_ENV": "CHUANGZHI_KEY",
+        "SEAM_TMPDIR": str(tmp_path / "tmp"),
+        "UV_CACHE_DIR": str(tmp_path / "uv"),
+        "PIP_CACHE_DIR": str(tmp_path / "pip"),
+        "MODELSCOPE_CACHE": str(tmp_path / "ms"),
+        "SEAM_ASCENDC_KB": str(tmp_path / "kb.sqlite"),
+        "SEAM_TRANSPORT_BACKOFF_S": "0",
+    }
 
 
 def _make_sample_task(task_dir: Path) -> None:
@@ -308,7 +347,7 @@ def test_triage_agent_done_on_pass_and_timeout_branches(tmp_path: Path):
     assert t4["decision"] == "stop"
 
 
-def test_diagnose_agent_cli_no_dsh_and_readonly_guard(tmp_path: Path):
+def test_diagnose_agent_cli_legacy_disable_flag_and_readonly_guard(tmp_path: Path):
     out = tmp_path / "run_diag"
     ws = out / "workspace"
     _make_sample_task(ws)
@@ -335,6 +374,85 @@ def test_diagnose_agent_cli_no_dsh_and_readonly_guard(tmp_path: Path):
     reverted = da._enforce_readonly(ws, snap)
     assert "op_kernel/k.cpp" in reverted
     assert (ws / "op_kernel" / "k.cpp").read_text(encoding="utf-8") == "int x = 1;\n"
+
+
+def test_operator_pi_modes_readonly_reports_and_triage_guard(tmp_path: Path):
+    task = tmp_path / "SampleOp"
+    _make_sample_task(task)
+    out = tmp_path / "output with spaces"
+    env = _pi_env(tmp_path, '''
+        assert env['SEAM_PROVIDER'] == 'test-provider' and env['SEAM_MODEL'] == 'test-model'
+        assert env['SEAM_BASE_URL'] == 'https://example.invalid/v1' and env['SEAM_API_KEY_ENV'] == 'TEST_KEY'
+        if mode == 'operator':
+            assert env['SEAM_BASH_TIMEOUT_MS'] == env['SEAM_BASH_MAX_TIMEOUT_MS'] == '30000'
+            assert 'find / grep / bash / subagent' in prompt and 'timeoutMs' in prompt
+            print('no solution yet')
+        elif mode == 'diagnose':
+            assert 'evidence.json' in prompt and 'only read, find and grep' in prompt
+            print('```json')
+            print(json.dumps({'fault_stage': 'E2_shape', 'root_cause': 'unexpected output rank'}))
+            print('```')
+        elif mode == 'triage':
+            assert 'unexpected output rank' in prompt and 'only read, find and grep' in prompt
+            print(json.dumps({'decision': 'retry_clean_card', 'reason': 'test guard'}))
+        print('diagnostic stderr, not part of JSON', file=sys.stderr)
+    ''')
+    env["TEST_KEY"] = env.pop("CHUANGZHI_KEY")
+    subprocess.run([
+        "bash", str(SCRIPTS_DIR / "run_operator_agent.sh"), str(task), str(tmp_path),
+        "--target-soc", "Ascend910B3", "--device", "auto", "--operator-output-dir", str(out),
+        "--profile", "legacy", "--provider", "test-provider", "--model", "test-model",
+        "--base-url", "https://example.invalid/v1", "--api-key-env", "TEST_KEY",
+        "--bash-timeout-ms", "60000", "--bash-max-timeout-ms", "30000",
+        "--skip-ref-audit", "--task-budget", "240", "--repair-rounds", "0",
+    ], env=env, check=True)
+    calls = [line.split(" ", 1) for line in (tmp_path / "pi-calls.log").read_text().splitlines()]
+    assert [mode for mode, _ in calls] == ["operator", "diagnose", "triage"]
+    assert all(not Path(filename).exists() for _, filename in calls[1:])
+    ws = out / "workspace"
+    diag = json.loads((ws / "analysis/diagnosis.json").read_text())
+    assert diag["agent_used"] and diag["fault_stage"] == "candidate_shape"
+    assert "unexpected output rank" in (ws / "analysis/diagnosis.md").read_text()
+    assert json.loads((ws / "analysis/plan.json").read_text())["priority"] == "shape"
+    triage = json.loads((ws / "triage.json").read_text())
+    assert triage["agent_used"] and triage["decision"] == "resume"
+    assert triage["extra_budget_s"] == 3600
+    assert "diagnostic stderr" in (ws / "triage_agent.log").read_text()
+
+
+def test_pi_failure_uses_deterministic_reports_not_stderr_or_stale_files(tmp_path: Path):
+    ws = tmp_path / "workspace"
+    _make_sample_task(ws)
+    (ws / "triage_agent_out.json").write_text('{"decision":"resume"}')
+    env = _pi_env(tmp_path, '''
+        if mode == 'diagnose':
+            print('{"root_cause":"partial answer"}')
+            sys.exit(1)
+        print('invalid JSON')
+        print('{"decision":"resume"}', file=sys.stderr)
+    ''')
+    for mode, flag in [("diagnose", "--no-notes"), ("triage", "--use-agent")]:
+        subprocess.run([sys.executable, str(SCRIPTS_DIR / f"{mode}_agent.py"), "--task", str(ws),
+                        "--profile", "legacy", flag], env=env, check=True)
+    assert len((tmp_path / "pi-calls.log").read_text().splitlines()) == 2
+    assert not json.loads((ws / "analysis/diagnosis.json").read_text())["agent_used"]
+    triage = json.loads((ws / "triage.json").read_text())
+    assert not triage["agent_used"] and triage["decision"] == triage["baseline_decision"] == "stop"
+
+
+def test_triage_reads_legacy_api_evidence_but_prefers_current_attempt(tmp_path: Path):
+    ta = _load_script("triage_agent")
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    run = tmp_path / "run.json"
+    run.write_text(json.dumps({"agent_exit": 1, "dsh_api_error": True}))
+    assert ta.deterministic_triage(ta.collect_evidence(ws))["decision"] == "retry_api"
+    run.write_text(json.dumps({"agent_exit": 1}))
+    (tmp_path / "dsh-last.log").write_text("Connection error")
+    assert ta.deterministic_triage(ta.collect_evidence(ws))["decision"] == "retry_api"
+    run.write_text(json.dumps({"agent_exit": 1, "agent_api_error": False}))
+    (tmp_path / "agent-last.log").write_text("local failure")
+    assert ta.deterministic_triage(ta.collect_evidence(ws))["decision"] == "stop"
 
 
 def test_scheduler_followup_transitions(tmp_path: Path):
@@ -1172,34 +1290,7 @@ def test_run_operator_agent_in_budget_repair_loop_triggers_once_and_records_roun
     kb_dir.mkdir()
     out_dir = tmp_path / "out_repair"
 
-    # Fake PATH bin with timeout shim + fake dsh that counts calls
-    fake_bin = tmp_path / "fakebin"
-    fake_bin.mkdir()
-    call_log = tmp_path / "dsh_calls.log"
-    (fake_bin / "timeout").write_text(
-        "#!/usr/bin/env bash\n"
-        "while [[ \"$1\" == -* ]]; do shift; done\n"
-        "shift\n"
-        "exec \"$@\"\n",
-        encoding="utf-8",
-    )
-    (fake_bin / "timeout").chmod(0o755)
-    (fake_bin / "dsh").write_text(
-        "#!/usr/bin/env bash\n"
-        f"echo \"CALL\" >> \"{call_log}\"\n"
-        "exit 0\n",
-        encoding="utf-8",
-    )
-    (fake_bin / "dsh").chmod(0o755)
-
-    env = os.environ.copy()
-    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
-    env["CHUANGZHI_KEY"] = "dummy-key"
-    env["SEAM_TMPDIR"] = str(tmp_path / "tmp")
-    env["UV_CACHE_DIR"] = str(tmp_path / "uv")
-    env["PIP_CACHE_DIR"] = str(tmp_path / "pip")
-    env["MODELSCOPE_CACHE"] = str(tmp_path / "ms")
-    env["SEAM_ASCENDC_KB"] = str(tmp_path / "kb_repair.sqlite")
+    env = _pi_env(tmp_path, "assert mode == 'operator'")
 
     proc = subprocess.run(
         [
@@ -1224,8 +1315,10 @@ def test_run_operator_agent_in_budget_repair_loop_triggers_once_and_records_roun
     assert "task_card/kb_context.md" in repair_prompt
     assert (out_dir / "workspace" / "task_card" / "kb_context.md").is_file()
     # Initial call + empty-turn retry (no solution.json) + 1 closed-loop repair call = 3 calls
-    calls = call_log.read_text(encoding="utf-8").splitlines()
-    assert len(calls) == 3
+    calls = (tmp_path / "pi-calls.log").read_text().splitlines()
+    assert [Path(call.split(" ", 1)[1]).name for call in calls] == [
+        "test-repair-1.prompt.txt", "retry.prompt.txt", "repair-1.prompt.txt",
+    ]
 
 
 def test_triage_and_scheduler_unified_contract_eval_only_cap_and_budget_reserve(tmp_path: Path):
@@ -1398,48 +1491,19 @@ def test_fast_iter_corrupt_cmake_recovery_and_live_507015_auto_sanitizer(tmp_pat
 
 
 def test_run_operator_agent_transport_retry_in_place(tmp_path: Path):
-    """Verify run_operator_agent.sh retries in-place when dsh fails with TRANSPORT: Connection error."""
+    """Verify run_operator_agent.sh retries in-place on a Pi transport error."""
     task_dir = tmp_path / "LstmOp"
     _make_sample_task(task_dir)
     kb_dir = tmp_path / "kb"
     kb_dir.mkdir()
     out_dir = tmp_path / "out_transport"
 
-    fake_bin = tmp_path / "fakebin"
-    fake_bin.mkdir()
-    counter_file = tmp_path / "dsh_count.txt"
-    (fake_bin / "timeout").write_text(
-        "#!/usr/bin/env bash\n"
-        "while [[ \"$1\" == -* ]]; do shift; done\n"
-        "shift\n"
-        "exec \"$@\"\n",
-        encoding="utf-8",
-    )
-    (fake_bin / "timeout").chmod(0o755)
-    (fake_bin / "dsh").write_text(
-        "#!/usr/bin/env bash\n"
-        f"N=0; [[ -f \"{counter_file}\" ]] && N=$(cat \"{counter_file}\")\n"
-        "N=$((N + 1))\n"
-        f"echo \"$N\" > \"{counter_file}\"\n"
-        "if [[ \"$N\" -eq 1 ]]; then\n"
-        "  echo \"dsh: TRANSPORT: Connection error.\" >&2\n"
-        "  exit 1\n"
-        "fi\n"
-        "echo '{\"sources\": []}' > solution.json\n"
-        "exit 0\n",
-        encoding="utf-8",
-    )
-    (fake_bin / "dsh").chmod(0o755)
-
-    env = os.environ.copy()
-    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
-    env["CHUANGZHI_KEY"] = "dummy-key"
-    env["SEAM_TMPDIR"] = str(tmp_path / "tmp")
-    env["UV_CACHE_DIR"] = str(tmp_path / "uv")
-    env["PIP_CACHE_DIR"] = str(tmp_path / "pip")
-    env["MODELSCOPE_CACHE"] = str(tmp_path / "ms")
-    env["SEAM_ASCENDC_KB"] = str(tmp_path / "kb_tr.sqlite")
-    env["SEAM_TRANSPORT_BACKOFF_S"] = "0"
+    env = _pi_env(tmp_path, '''
+        assert mode == 'operator'
+        if n == 1:
+            sys.exit('TRANSPORT: Connection error.')
+        Path('solution.json').write_text('{"sources": []}')
+    ''')
 
     proc = subprocess.run(
         [
@@ -1455,10 +1519,11 @@ def test_run_operator_agent_transport_retry_in_place(tmp_path: Path):
         env=env, capture_output=True, text=True, check=False,
     )
     assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
-    assert int(counter_file.read_text(encoding="utf-8").strip()) == 2
+    assert len((tmp_path / "pi-calls.log").read_text().splitlines()) == 2
     assert (out_dir / "transport-retry-1.prompt.txt").is_file()
     run_meta = json.loads((out_dir / "run.json").read_text(encoding="utf-8"))
     assert run_meta["agent_exit"] == 0
+    assert run_meta["agent_api_error"] is False
     assert run_meta["agent_attempts"] == 2
 
 
@@ -1947,46 +2012,16 @@ def test_run_operator_agent_two_phase_repair_reserve_and_full_context_transport_
         encoding="utf-8",
     )
 
-    fake_bin = tmp_path / "fakebin"
-    fake_bin.mkdir()
-    counter = tmp_path / "dsh_n.txt"
-    (fake_bin / "timeout").write_text(
-        "#!/usr/bin/env bash\n"
-        "while [[ \"$1\" == -* ]]; do shift; done\n"
-        "shift\n"
-        "exec \"$@\"\n",
-        encoding="utf-8",
-    )
-    (fake_bin / "timeout").chmod(0o755)
-    # Call 1: transient TRANSPORT error -> triggers transport retry with full context
-    # Call 2: exits 124 (simulating Phase 1 hitting timeout after writing solution.json)
-    # Call 3 (repair round!): runs because REPAIR_RESERVE was protected from Phase 1!
-    (fake_bin / "dsh").write_text(
-        "#!/usr/bin/env bash\n"
-        f"N=0; [[ -f \"{counter}\" ]] && N=$(cat \"{counter}\")\n"
-        "N=$((N + 1))\n"
-        f"echo \"$N\" > \"{counter}\"\n"
-        "if [[ \"$N\" -eq 1 ]]; then\n"
-        "  echo 'dsh: TRANSPORT: Connection error.' >&2\n"
-        "  exit 1\n"
-        "elif [[ \"$N\" -eq 2 ]]; then\n"
-        "  echo '{\"sources\": []}' > solution.json\n"
-        "  exit 124\n"
-        "fi\n"
-        "exit 0\n",
-        encoding="utf-8",
-    )
-    (fake_bin / "dsh").chmod(0o755)
-
-    env = os.environ.copy()
-    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
-    env["CHUANGZHI_KEY"] = "dummy-key"
-    env["SEAM_TMPDIR"] = str(tmp_path / "tmp")
-    env["UV_CACHE_DIR"] = str(tmp_path / "uv")
-    env["PIP_CACHE_DIR"] = str(tmp_path / "pip")
-    env["MODELSCOPE_CACHE"] = str(tmp_path / "ms")
-    env["SEAM_ASCENDC_KB"] = str(tmp_path / "kb_2p.sqlite")
-    env["SEAM_TRANSPORT_BACKOFF_S"] = "0"
+    env = _pi_env(tmp_path, '''
+        assert mode == 'operator'
+        assert env['SEAM_BASH_TIMEOUT_MS'] == '120000'
+        assert env['SEAM_BASH_MAX_TIMEOUT_MS'] == '3600000'
+        if n == 1:
+            sys.exit('TRANSPORT: Connection error.')
+        if n == 2:
+            Path('solution.json').write_text('{"sources": []}')
+            sys.exit(124)
+    ''')
 
     proc = subprocess.run(
         [
@@ -2005,8 +2040,8 @@ def test_run_operator_agent_two_phase_repair_reserve_and_full_context_transport_
         env=env, capture_output=True, text=True, check=False,
     )
     assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
-    # 3 dsh calls: 1 (transport fail) + 1 (Phase 1 timeout 124) + 1 (post-full repair round!)
-    assert int(counter.read_text(encoding="utf-8").strip()) == 3
+    # Three Pi calls: transport failure, Phase 1 timeout, then reserved repair round.
+    assert len((tmp_path / "pi-calls.log").read_text().splitlines()) == 3
     run_meta = json.loads((out_dir / "run.json").read_text(encoding="utf-8"))
     assert run_meta["repair_rounds_used"] == 1
     assert run_meta["full_exit"] != 5  # advisory ref audit did NOT early-stop
@@ -2017,11 +2052,7 @@ def test_run_operator_agent_two_phase_repair_reserve_and_full_context_transport_
     assert "fast_iter.py" in tretry_txt
     assert "ORIGINAL TASK CONTEXT" in tretry_txt
 
-    # dsh patch overrides headless 60s bash-sandbox default with FREEHAND-style timeoutMs / maxTimeoutMs
-    patch_txt = (out_dir / "test-two-phase.patch.yml").read_text(encoding="utf-8")
-    assert "- id: bash-sandbox" in patch_txt
-    assert "timeoutMs: 120000" in patch_txt
-    assert "maxTimeoutMs: 3600000" in patch_txt
+    assert not list(out_dir.glob("*.patch.yml"))
 
 
 def test_scheduler_priority_separate_infra_retries_and_input_gen_toggle(tmp_path: Path):
@@ -2153,7 +2184,7 @@ def test_pipeline_audit_sigpipe_transport_stale_feedback_and_triage_guards(tmp_p
     sched = _load_script("schedule_operator_runs")
     npu = _load_script("npu_pool")
 
-    # 1. SIGPIPE regression: large (>150KB) dsh output containing TRANSPORT error must STILL retry under pipefail
+    # 1. SIGPIPE regression: large (>150KB) Pi output containing TRANSPORT error must STILL retry under pipefail
     task_dir = tmp_path / "BigLogOp"
     _make_sample_task(task_dir)
     kb_dir = tmp_path / "kb"
@@ -2167,40 +2198,16 @@ def test_pipeline_audit_sigpipe_transport_stale_feedback_and_triage_guards(tmp_p
         encoding="utf-8",
     )
 
-    fake_bin = tmp_path / "fakebin_sp"
-    fake_bin.mkdir()
-    cnt = tmp_path / "cnt_sp.txt"
-    (fake_bin / "timeout").write_text(
-        "#!/usr/bin/env bash\nwhile [[ \"$1\" == -* ]]; do shift; done\nshift\nexec \"$@\"\n",
-        encoding="utf-8",
-    )
-    (fake_bin / "timeout").chmod(0o755)
     # Call 1 prints TRANSPORT error THEN >150KB of JSON padding inside the last 80 lines (triggers SIGPIPE in old pipe!)
     # Call 2 exits 0 WITHOUT writing solution.json (so FULL_RC=2 must NOT falsely mark IS_PASS=1 from stale final-feedback!)
-    (fake_bin / "dsh").write_text(
-        "#!/usr/bin/env bash\n"
-        f"N=0; [[ -f \"{cnt}\" ]] && N=$(cat \"{cnt}\")\n"
-        "N=$((N + 1))\n"
-        f"echo \"$N\" > \"{cnt}\"\n"
-        "if [[ \"$N\" -eq 1 ]]; then\n"
-        "  echo 'dsh: TRANSPORT: Connection error.' >&2\n"
-        "  python3 -c 'for i in range(40): print(\"X\" * 5000)'\n"
-        "  exit 1\n"
-        "fi\n"
-        "exit 0\n",
-        encoding="utf-8",
-    )
-    (fake_bin / "dsh").chmod(0o755)
-
-    env = os.environ.copy()
-    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
-    env["CHUANGZHI_KEY"] = "dummy-key"
-    env["SEAM_TMPDIR"] = str(tmp_path / "tmp")
-    env["UV_CACHE_DIR"] = str(tmp_path / "uv")
-    env["PIP_CACHE_DIR"] = str(tmp_path / "pip")
-    env["MODELSCOPE_CACHE"] = str(tmp_path / "ms")
-    env["SEAM_ASCENDC_KB"] = str(tmp_path / "kb_sp.sqlite")
-    env["SEAM_TRANSPORT_BACKOFF_S"] = "0"
+    env = _pi_env(tmp_path, '''
+        assert mode == 'operator'
+        if n == 1:
+            print('TRANSPORT: Connection error.', file=sys.stderr)
+            for i in range(40):
+                print('X' * 5000)
+            sys.exit(1)
+    ''')
 
     proc = subprocess.run(
         [
@@ -2215,8 +2222,8 @@ def test_pipeline_audit_sigpipe_transport_stale_feedback_and_triage_guards(tmp_p
         env=env, capture_output=True, text=True, check=False,
     )
     assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
-    assert int(cnt.read_text(encoding="utf-8").strip()) >= 2  # transport retry actually fired!
-    assert (out_dir / "dsh-last.log").is_file()
+    assert len((tmp_path / "pi-calls.log").read_text().splitlines()) >= 2
+    assert (out_dir / "agent-last.log").is_file()
     # Stale final-feedback.jsonl MUST NOT cause false triage='done' when FULL_RC=2 (no solution)
     triage_out = json.loads((ws / "triage.json").read_text(encoding="utf-8"))
     assert triage_out["decision"] != "done"
@@ -3174,7 +3181,6 @@ def test_fast_probe_runtime_aliasing_detection_and_explain_surface(tmp_path: Pat
     assert "aliasing_false_pass" in (ws_al / "analysis" / "failure-card.md").read_text(encoding="utf-8")
     na_al = rf.format_next_action_prompt(ws_al, REPO_ROOT, device="0")
     assert "FALSE-PASS ALIASING WARNING" in na_al
-
 
 
 

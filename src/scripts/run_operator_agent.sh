@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Thin kernel-agent loop: one persistent dsh session, all tools, task-level DDL,
+# Thin kernel-agent loop: one persistent Pi session, all tools, task-level DDL,
 # pre-flight reference audit, diagnostic subagent CLI, and timeout triage subagent.
 set -euo pipefail
 
@@ -33,16 +33,16 @@ Options:
   --ref-audit-timeout SEC    Per-case timeout for pre-flight reference_audit.py (default SEAM_REF_AUDIT_TIMEOUT or 180)
   --ref-audit-limit N        Number of sampled workloads in pre-flight reference_audit.py (default SEAM_REF_AUDIT_LIMIT or 4)
   --build-gate-timeout SEC   Final build gate bootstrap timeout (default SEAM_BUILD_GATE_TIMEOUT or 600)
-  --bash-timeout-ms MS       Default tool-bash timeoutMs in dsh patch (default SEAM_BASH_TIMEOUT_MS or 120000)
-  --bash-max-timeout-ms MS   Max tool-bash timeoutMs cap in dsh patch (default max(task-budget, full-timeout)*1000)
-  --profile NAME             dsh profile (default headless)
+  --bash-timeout-ms MS       Default bash timeoutMs (default SEAM_BASH_TIMEOUT_MS or 120000)
+  --bash-max-timeout-ms MS   Max bash timeoutMs (default max(task-budget, full-timeout)*1000)
+  --profile NAME             Accepted for compatibility; ignored
   --ensure-key               Export a key from /root/.local/share/opencode/auth.json
   --resume                   Continue in existing workspace (preserve sources/checkpoints/notes/analysis)
   --eval-only                Skip agent run; only run final build gate, full eval, diagnosis, and triage
   --skip-ref-audit           Skip pre-flight reference_audit.py
   --strict-ref-audit         Early-stop task if pre-flight reference_audit returns all_failed (default: advisory only)
-  --no-diagnose-agent        Disable autonomous dsh inside post-run diagnose_agent.py
-  --no-triage-agent          Disable autonomous dsh inside post-run triage_agent.py
+  --no-diagnose-agent        Disable autonomous Pi inside post-run diagnose_agent.py
+  --no-triage-agent          Disable autonomous Pi inside post-run triage_agent.py
   --no-sanitize              Disable conditional mssanitizer inside post-run diagnosis
   --repair-rounds N          In-budget diagnose->repair->full closed-loop rounds (default 1)
   --repair-reserve SEC       Optional budget explicitly reserved for post-full repair (default 0; full eval time never deducts from remaining agent budget)
@@ -70,7 +70,6 @@ REF_AUDIT_LIMIT="${SEAM_REF_AUDIT_LIMIT:-4}"
 BUILD_GATE_TIMEOUT="${SEAM_BUILD_GATE_TIMEOUT:-600}"
 BASH_TIMEOUT_MS="${SEAM_BASH_TIMEOUT_MS:-120000}"
 BASH_MAX_TIMEOUT_MS="${SEAM_BASH_MAX_TIMEOUT_MS:-}"
-PROFILE="${SEAM_DSH_PROFILE:-headless}"
 ENSURE_KEY=0
 RESUME=0
 EVAL_ONLY=0
@@ -104,7 +103,7 @@ while [[ $# -gt 0 ]]; do
     --build-gate-timeout) BUILD_GATE_TIMEOUT="$2"; shift 2 ;;
     --bash-timeout-ms) BASH_TIMEOUT_MS="$2"; shift 2 ;;
     --bash-max-timeout-ms) BASH_MAX_TIMEOUT_MS="$2"; shift 2 ;;
-    --profile) PROFILE="$2"; shift 2 ;;
+    --profile) shift 2 ;;
     --ensure-key) ENSURE_KEY=1; shift ;;
     --resume) RESUME=1; shift ;;
     --eval-only) EVAL_ONLY=1; RESUME=1; shift ;;
@@ -265,11 +264,11 @@ write_run_json() {
   local ref_status="${2:-}"
   python3 - "$OUT/run.json" "$RUN_ID" "$TASK_NAME" "$ATTEMPTS" "$RC" "$DUR" \
     "$REVIEW_RC" "$BUILD_GATE" "$triage_dec" "$FULL_RC" "$FULL_DUR" \
-    "$WORKSPACE" "$ref_status" "$RESUME" "$EVAL_ONLY" "$REPAIR_ROUNDS_USED" "${DSH_API_ERROR:-0}" <<'PY'
+    "$WORKSPACE" "$ref_status" "$RESUME" "$EVAL_ONLY" "$REPAIR_ROUNDS_USED" "$AGENT_API_ERROR" <<'PY'
 import json, sys
 (
     path, run_id, task, attempts, rc, dur, review_rc, build_gate,
-    triage_dec, full_rc, full_dur, workspace, ref_status, resume, eval_only, repair_rounds_used, dsh_api_error,
+    triage_dec, full_rc, full_dur, workspace, ref_status, resume, eval_only, repair_rounds_used, agent_api_error,
 ) = sys.argv[1:]
 data = {
     "run_id": run_id,
@@ -284,7 +283,7 @@ data = {
     "full_exit": int(full_rc),
     "full_duration_s": int(full_dur),
     "repair_rounds_used": int(repair_rounds_used),
-    "dsh_api_error": bool(int(dsh_api_error)),
+    "agent_api_error": bool(int(agent_api_error)),
     "resume": bool(int(resume)),
     "eval_only": bool(int(eval_only)),
     "workspace": workspace,
@@ -330,7 +329,7 @@ BUILD_GATE=0
 FULL_RC=2
 FULL_DUR=0
 REPAIR_ROUNDS_USED=0
-DSH_API_ERROR=0
+AGENT_API_ERROR=0
 
 if [[ "$STRICT_REF_AUDIT" == "1" && ( "$REF_AUDIT_RC" -eq 2 || "$REF_AUDIT_STATUS" == "all_failed" ) ]]; then
   echo "early stop (strict): pre-flight reference audit failed on all sampled cases" >> "$OUT/agent.log"
@@ -356,37 +355,7 @@ if (( BASH_TIMEOUT_MS > BASH_MAX_TIMEOUT_MS )); then
   BASH_TIMEOUT_MS="$BASH_MAX_TIMEOUT_MS"
 fi
 
-PATCH="$OUT/$RUN_ID.patch.yml"
 PROMPT="$OUT/$RUN_ID.prompt.txt"
-cat > "$PATCH" <<EOF
-- id: tool-bash
-  disabled: false
-- id: bash-sandbox
-  config:
-    timeoutMs: $BASH_TIMEOUT_MS
-    maxTimeoutMs: $BASH_MAX_TIMEOUT_MS
-- id: tool-fs
-  disabled: false
-- id: tool-fs-search
-  disabled: false
-- id: tool-subagent
-  disabled: false
-- id: llm-pi-ai
-  config:
-    providers:
-      $PROVIDER:
-        displayName: $PROVIDER
-        api: openai-completions
-        baseURL: $BASE_URL
-        apiKeyEnv: $API_KEY_ENV
-        models:
-          - id: $MODEL
-            contextWindow: 262144
-- id: agent-default-model
-  config:
-    provider: $PROVIDER
-    model: $MODEL
-EOF
 
 NOW=$(date +%s)
 # Optional explicit repair reserve (default 0: Phase 1 gets 100% of TASK_BUDGET; full eval
@@ -416,7 +385,7 @@ ${RESUME_NEXT_ACTION}
 fi
 # Remove any prior attempt's triage.json so a timeout/crash in this attempt can NEVER
 # be mistaken for the previous attempt's decision by schedule_operator_runs.py.
-rm -f "$WORKSPACE/triage.json" "$OUT/dsh-last.log"
+rm -f "$WORKSPACE/triage.json" "$OUT/agent-last.log"
 
 if [[ "$DEVICE" == "auto" ]]; then
   NPU_LINE="NPU: auto (dynamic NPU pool: $NPU_POOL — fast_iter.py / kernel_eval.py / run_sanitizer.py lease a free card automatically; wrap any ad-hoc torch_npu command with 'python3 $REPO_ROOT/src/scripts/npu_pool.py run -- <cmd>')"
@@ -443,8 +412,8 @@ KernelBench root: $KB_ROOT
 Task deadline: $DEADLINE ($DEADLINE_HUMAN, about $((TASK_BUDGET / 60)) minutes from launch)
 
 Core tools (primary loop):
-- read / write / edit / glob / grep / bash / subagent
-- bash timeout control (FREEHAND-style): \`tool-bash\` defaults to $((BASH_TIMEOUT_MS / 1000))s and accepts an explicit \`timeoutMs\` up to ${BASH_MAX_TIMEOUT_MS}ms ($((BASH_MAX_TIMEOUT_MS / 1000))s). For long commands (bootstrap/build, sanitizer, or \`kernel_eval.py full\`), pass an explicit \`timeoutMs\` and wait synchronously instead of backgrounding with \`&\` and polling; keep single-case kernel tests short so deadlocks fail fast.
+- read / write / edit / find / grep / bash / subagent
+- \`bash\` defaults to ${BASH_TIMEOUT_MS}ms and accepts an explicit \`timeoutMs\` up to ${BASH_MAX_TIMEOUT_MS}ms ($((BASH_MAX_TIMEOUT_MS / 1000))s). For long commands (bootstrap/build, sanitizer, or \`kernel_eval.py full\`), pass an explicit \`timeoutMs\` and wait synchronously instead of backgrounding with \`&\` and polling; keep single-case kernel tests short so deadlocks fail fast.
 - local fast iteration (default loop; auto-captures CANN plog and auto-isolates first RUNTIME_ERROR/TIMEOUT):
   python $REPO_ROOT/src/scripts/fast_iter.py bootstrap --task $WORKSPACE
   python $REPO_ROOT/src/scripts/fast_iter.py build --task $WORKSPACE
@@ -519,7 +488,7 @@ MAX_TRANSPORT_RETRIES="${SEAM_TRANSPORT_RETRIES:-5}"
 TRANSPORT_BACKOFF_S="${SEAM_TRANSPORT_BACKOFF_S:-15}"
 TRANSPORT_RETRIES_TOTAL=0
 
-run_dsh_once() {
+run_pi_once() {
   local run_timeout="$1"
   local prompt_file="$2"
   set +e
@@ -536,37 +505,36 @@ run_dsh_once() {
       export SEAM_BUILD_JOBS="$BUILD_JOBS"
     fi
     export SEAM_ASCENDC_KB="$KB_DB_PATH"
-    export SEAM_PROVIDER="$PROVIDER" SEAM_MODEL="$MODEL" SEAM_BASE_URL="$BASE_URL" SEAM_API_KEY_ENV="$API_KEY_ENV" SEAM_DSH_PROFILE="$PROFILE"
-    # bwrap's fresh /dev hides davinci nodes; this profile is trusted and needs NPU access.
-    export DSH_PERMISSION_MODE="${SEAM_DSH_PERMISSION_MODE:-danger-full-access}"
+    export SEAM_PROVIDER="$PROVIDER" SEAM_MODEL="$MODEL" SEAM_BASE_URL="$BASE_URL" SEAM_API_KEY_ENV="$API_KEY_ENV"
+    export SEAM_BASH_TIMEOUT_MS="$BASH_TIMEOUT_MS" SEAM_BASH_MAX_TIMEOUT_MS="$BASH_MAX_TIMEOUT_MS"
     export NO_PROXY='127.0.0.1,localhost,::1' no_proxy='127.0.0.1,localhost,::1'
     timeout --signal=TERM --kill-after=120s "$run_timeout" \
-      dsh --profile "$PROFILE" --patch "$PATCH" "$(cat "$prompt_file")"
+      node "$REPO_ROOT/plugins/pi-seam/dist/agent.js" operator "$prompt_file"
   ) >> "$OUT/agent.log" 2>&1
   RC=$?
   set -e
 }
 
-run_dsh_with_transport_retry() {
+run_pi_with_transport_retry() {
   local init_timeout="$1"
   local init_prompt="$2"
   local phase_deadline="${3:-$DEADLINE}"
   local retries_here=0
   local log_offset tail_slice
-  DSH_API_ERROR=0
+  AGENT_API_ERROR=0
   log_offset=$(wc -c < "$OUT/agent.log" 2>/dev/null | tr -d ' ' || echo 0)
-  run_dsh_once "$init_timeout" "$init_prompt"
+  run_pi_once "$init_timeout" "$init_prompt"
 
-  # Capture latest dsh output slice safely without pipefail+SIGPIPE on grep -q
+  # Capture latest agent output slice safely without pipefail+SIGPIPE on grep -q
   tail_slice=$(tail -c +$((log_offset + 1)) "$OUT/agent.log" 2>/dev/null | tail -n 80 || true)
-  printf '%s\n' "$tail_slice" > "$OUT/dsh-last.log"
+  printf '%s\n' "$tail_slice" > "$OUT/agent-last.log"
 
-  # In-place retry on transient API/transport disconnects (scoped ONLY to the latest dsh log slice!)
+  # In-place retry on transient API/transport disconnects (scoped ONLY to the latest agent log slice!)
   while [[ "$RC" -ne 0 && "$RC" -ne 124 && "$retries_here" -lt "$MAX_TRANSPORT_RETRIES" ]]; do
     if ! grep -Eqi "transport|connection error|stream idle|request timed out|rate_limit|429|connection reset|bad gateway" <<<"$tail_slice"; then
       break
     fi
-    DSH_API_ERROR=1
+    AGENT_API_ERROR=1
     REMAIN=$(( phase_deadline - $(date +%s) ))
     if (( REMAIN <= 300 )); then
       break
@@ -588,7 +556,7 @@ run_dsh_with_transport_retry() {
       sleep_s=$((TRANSPORT_BACKOFF_S * mult))
       if (( sleep_s > 120 )); then sleep_s=120; fi
     fi
-    echo "transport retry ${retries_here}/${MAX_TRANSPORT_RETRIES}: previous dsh exited rc=${RC} on transient API/transport error; sleeping ${sleep_s}s (remaining=${REMAIN}s)" >> "$OUT/agent.log"
+    echo "transport retry ${retries_here}/${MAX_TRANSPORT_RETRIES}: previous Pi session exited rc=${RC} on transient API/transport error; sleeping ${sleep_s}s (remaining=${REMAIN}s)" >> "$OUT/agent.log"
     if (( sleep_s > 0 )); then sleep "$sleep_s"; fi
     REMAIN=$(( phase_deadline - $(date +%s) ))
     if (( REMAIN <= 300 )); then
@@ -598,7 +566,7 @@ run_dsh_with_transport_retry() {
     {
       cat <<TRETRY
 IMPORTANT — TRANSPORT RECONNECT (attempt ${retries_here}/${MAX_TRANSPORT_RETRIES}, remaining phase budget: ${REMAIN}s):
-The previous dsh session disconnected due to a transient API/transport error.
+The previous session disconnected due to a transient API/transport error.
 Continue the SAME task in this workspace — DO NOT restart from scratch.
 Read notes.md, experiments.md, research.md, and existing op_host/op_kernel/main.py/solution.json FIRST, then immediately resume building, testing, and verifying.
 
@@ -607,16 +575,16 @@ TRETRY
       cat "$init_prompt"
     } > "$tretry_prompt"
     log_offset=$(wc -c < "$OUT/agent.log" 2>/dev/null | tr -d ' ' || echo 0)
-    run_dsh_once "$REMAIN" "$tretry_prompt"
+    run_pi_once "$REMAIN" "$tretry_prompt"
     tail_slice=$(tail -c +$((log_offset + 1)) "$OUT/agent.log" 2>/dev/null | tail -n 80 || true)
-    printf '%s\n' "$tail_slice" > "$OUT/dsh-last.log"
+    printf '%s\n' "$tail_slice" > "$OUT/agent-last.log"
   done
   if [[ "$RC" -eq 0 ]]; then
-    DSH_API_ERROR=0
+    AGENT_API_ERROR=0
   elif [[ "$RC" -ne 124 ]] && grep -Eqi "transport|connection error|stream idle|request timed out|rate_limit|429|connection reset|bad gateway" <<<"$tail_slice"; then
-    DSH_API_ERROR=1
+    AGENT_API_ERROR=1
   else
-    DSH_API_ERROR=0
+    AGENT_API_ERROR=0
   fi
 }
 
@@ -624,11 +592,9 @@ START=$(date +%s)
 PHASE1_ELAPSED=0
 if [[ "$EVAL_ONLY" != "1" ]]; then
   ATTEMPTS=1
-  run_dsh_with_transport_retry "$PHASE1_BUDGET" "$PROMPT" "$DEADLINE"
+  run_pi_with_transport_retry "$PHASE1_BUDGET" "$PROMPT" "$DEADLINE"
 
-  # Headless dsh exits 0 when the model ends a turn without a tool call. If that
-  # happened before solution.json existed, continue in the same workspace once
-  # instead of treating a transient empty turn as a completed task.
+  # If the agent ended a turn before writing solution.json, continue once in place.
   if [[ "$RC" -eq 0 && ! -f "$WORKSPACE/solution.json" ]]; then
     REMAIN=$(( DEADLINE - $(date +%s) ))
     if (( REMAIN > 300 )); then
@@ -644,7 +610,7 @@ RETRY
         cat "$PROMPT"
       } > "$OUT/retry.prompt.txt"
       echo "retry: previous session produced no solution; remaining=${REMAIN}s" >> "$OUT/agent.log"
-      run_dsh_with_transport_retry "$REMAIN" "$OUT/retry.prompt.txt" "$DEADLINE"
+      run_pi_with_transport_retry "$REMAIN" "$OUT/retry.prompt.txt" "$DEADLINE"
     fi
   fi
   PHASE1_ELAPSED=$(( $(date +%s) - START ))
@@ -767,10 +733,9 @@ run_final_eval_and_diagnose() {
       --model "$MODEL"
       --base-url "$BASE_URL"
       --api-key-env "$API_KEY_ENV"
-      --profile "$PROFILE"
     )
     [[ "$BUILD_GATE" -eq 0 && -n "$FINAL_SOLUTION" ]] && DIAG_ARGS+=(--probe)
-    [[ "$NO_DIAGNOSE_AGENT" == "1" ]] && DIAG_ARGS+=(--no-dsh)
+    [[ "$NO_DIAGNOSE_AGENT" == "1" ]] && DIAG_ARGS+=(--no-agent)
     [[ "$NO_SANITIZE" == "1" ]] && DIAG_ARGS+=(--no-sanitize)
     python3 "$REPO_ROOT/src/scripts/diagnose_agent.py" "${DIAG_ARGS[@]}" >> "$OUT/agent.log" 2>&1 || true
   fi
@@ -839,7 +804,7 @@ REPAIR_EOF
   echo "starting in-budget repair round ${REPAIR_ROUNDS_USED}/${REPAIR_ROUNDS} (stage=${DIAG_STAGE:-unknown}, repair_budget=${REMAIN}s, reserve=${REPAIR_RESERVE}s)..." >> "$OUT/agent.log"
   REPAIR_START=$(date +%s)
   REPAIR_DEADLINE=$((REPAIR_START + REMAIN))
-  run_dsh_with_transport_retry "$REMAIN" "$REPAIR_PROMPT" "$REPAIR_DEADLINE"
+  run_pi_with_transport_retry "$REMAIN" "$REPAIR_PROMPT" "$REPAIR_DEADLINE"
   REPAIR_USED=$(( $(date +%s) - REPAIR_START ))
   AGENT_BUDGET_REMAIN=$(( AGENT_BUDGET_REMAIN - REPAIR_USED ))
   if (( AGENT_BUDGET_REMAIN < 0 )); then AGENT_BUDGET_REMAIN=0; fi
@@ -856,7 +821,6 @@ TRIAGE_ARGS=(
   --model "$MODEL"
   --base-url "$BASE_URL"
   --api-key-env "$API_KEY_ENV"
-  --profile "$PROFILE"
 )
 if [[ "$IS_PASS" != "1" ]]; then
   TRIAGE_ARGS+=(--probe)

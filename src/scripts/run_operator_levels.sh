@@ -5,16 +5,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 RUN_OPERATOR="$SCRIPT_DIR/run_operator.sh"
 COUNT=5
-SERVER_URL="http://127.0.0.1:4096"
 TARGET_SOC=""
-AGENT=""
 POLICY_PATH="$REPO_ROOT/docs/operator_constraints.example.json"
 OUTPUT_ROOT=""
 TASK_ROOT=""
 LEVELS=""
-MAX_ITER=5
-MESSAGE_TIMEOUT=900
-TOOL_BARRIER_TIMEOUT=180
+operator_options=()
 
 usage() {
     cat <<'USAGE'
@@ -28,11 +24,11 @@ Options:
   --count N                   Tasks per level (default: 5)
   --output-root DIR           Batch output/report directory
   --operator-constraints PATH JSON API policy
-  --server-url URL            OpenCode server (default: http://127.0.0.1:4096)
-  --agent NAME                OpenCode agent override
-  --max-iter N                Maximum repair iterations per task (default: 5)
-  --message-timeout N         OpenCode message timeout seconds (default: 900)
-  --tool-barrier-timeout N    Seconds before a completed-tool stall is aborted (default: 180)
+  --provider NAME             Pi provider name
+  --model NAME                Model ID
+  --base-url URL              OpenAI-compatible API
+  --api-key-env NAME          Environment variable containing the API key
+  --phase-timeout SECONDS     Default phase budget
   --help                      Show this help
 USAGE
 }
@@ -48,11 +44,9 @@ while [[ $# -gt 0 ]]; do
         --output-root) [[ $# -ge 2 ]] || { echo "--output-root requires a path" >&2; exit 2; }; OUTPUT_ROOT="$2"; shift 2 ;;
         --target-soc) [[ $# -ge 2 ]] || { echo "--target-soc requires a value" >&2; exit 2; }; TARGET_SOC="$2"; shift 2 ;;
         --operator-constraints) [[ $# -ge 2 ]] || { echo "--operator-constraints requires a path" >&2; exit 2; }; POLICY_PATH="$2"; shift 2 ;;
-        --server-url) [[ $# -ge 2 ]] || { echo "--server-url requires a URL" >&2; exit 2; }; SERVER_URL="$2"; shift 2 ;;
-        --agent) [[ $# -ge 2 ]] || { echo "--agent requires a name" >&2; exit 2; }; AGENT="$2"; shift 2 ;;
-        --max-iter) [[ $# -ge 2 && "$2" =~ ^[1-9][0-9]*$ ]] || { echo "--max-iter requires a positive integer" >&2; exit 2; }; MAX_ITER="$2"; shift 2 ;;
-        --message-timeout) [[ $# -ge 2 && "$2" =~ ^[1-9][0-9]*$ ]] || { echo "--message-timeout requires a positive integer" >&2; exit 2; }; MESSAGE_TIMEOUT="$2"; shift 2 ;;
-        --tool-barrier-timeout) [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]] || { echo "--tool-barrier-timeout requires a non-negative integer" >&2; exit 2; }; TOOL_BARRIER_TIMEOUT="$2"; shift 2 ;;
+        --provider|--model|--base-url|--api-key-env|--phase-timeout|--server-url|--agent|--max-iter|--message-timeout|--tool-barrier-timeout)
+            [[ -n ${2:-} ]] || { echo "$1 requires a value" >&2; exit 2; }
+            operator_options+=("$1" "$2"); shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac
@@ -90,7 +84,7 @@ report="$OUTPUT_ROOT/operator_batch_report.md"
     echo "- Task root: \`$TASK_ROOT\`"
     echo "- Target SoC: \`$TARGET_SOC\`"
     echo "- 每个 level: 前 $COUNT 个 task"
-    echo "- OpenCode: \`$SERVER_URL\`"
+    echo "- Agent: Pi"
     echo
     echo "| Level | Operator | Exit code | Log |"
     echo "|---|---|---:|---|"
@@ -104,8 +98,7 @@ for level_dir in "${level_dirs[@]}"; do
         task_output="$OUTPUT_ROOT/$(basename "$level_dir")/$operator"
         mkdir -p "$task_output"
         log="$task_output/launcher.log"
-        args=("$task" "$KERNELBENCH_ROOT" --target-soc "$TARGET_SOC" --operator-output-dir "$task_output" --operator-constraints "$POLICY_PATH" --server-url "$SERVER_URL" --max-iter "$MAX_ITER" --message-timeout "$MESSAGE_TIMEOUT" --tool-barrier-timeout "$TOOL_BARRIER_TIMEOUT")
-        [[ -n "$AGENT" ]] && args+=(--agent "$AGENT")
+        args=("$task" "$KERNELBENCH_ROOT" --target-soc "$TARGET_SOC" --operator-output-dir "$task_output" --operator-constraints "$POLICY_PATH" "${operator_options[@]}")
         echo "Running $(basename "$level_dir")/$operator"
         if bash "$RUN_OPERATOR" "${args[@]}" >"$log" 2>&1; then code=0; else code=$?; fi
         [[ "$code" -eq 0 ]] || failed=$((failed + 1))

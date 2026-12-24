@@ -2,11 +2,9 @@ import { createHash } from 'node:crypto'
 import { mkdir, realpath, rm } from 'node:fs/promises'
 import { join, resolve as absolute } from 'node:path'
 import { DomainBridge } from './bridge.js'
-import { DshRuntime, type DshHost } from './dsh-runtime.js'
-import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { WorkflowEngine } from '@deepseek-ai/dsh-workflow'
+import { PiRuntime } from './pi-runtime.js'
+import type { PiModel } from './pi-agent.js'
 import { NativeWorkflow } from './native-workflow.js'
-import type { WorkflowTransport } from './workflow-transport.js'
 import { buildWorkflowPackage, loadWorkflowPackage, verifyPackageBindings, type WorkflowPackage } from './workflow-package.js'
 import { RunStore } from './store.js'
 import { createShellPhase } from './shell.js'
@@ -20,7 +18,7 @@ export interface ControllerConfig {
   workflows: Record<string, string>
   workflowPackages?: Record<string, string>
   roleTools: Record<string, string[]>
-  roleOptions?: Record<string, Data>
+  roleModels: Record<string, PiModel>
   defaultTimeoutSeconds: number
   maxPromptBytes: number
 }
@@ -29,12 +27,12 @@ interface ActiveRun { engine: NativeWorkflow; done: Promise<RunSnapshot> }
 
 export class SeamController {
   private readonly active = new Map<string, ActiveRun>()
-  private readonly chats = new Map<string, { runtime: DshRuntime; release(): Promise<void> }>()
+  private readonly chats = new Map<string, { runtime: PiRuntime; release(): Promise<void> }>()
   private readonly pending = new Set<Promise<unknown>>()
   private readonly packages = new Map<string, Promise<WorkflowPackage>>()
   private closing = false
   private readonly lifecycle = new AbortController()
-  constructor(private readonly host: DshHost, private readonly config: ControllerConfig, private readonly workflowEngine: WorkflowEngine, private readonly transport: WorkflowTransport) {
+  constructor(private readonly config: ControllerConfig) {
     if (![config.repository, config.runRoot, config.python].every(value => typeof value === 'string' && value.length > 0)) throw new Error('repository, runRoot and python are required')
     if (!Number.isSafeInteger(config.maxPromptBytes) || !(config.maxPromptBytes > 0) || !Number.isFinite(config.defaultTimeoutSeconds) || !(config.defaultTimeoutSeconds > 0)) throw new Error('Explicit finite prompt and phase budgets are required')
     if (!config.workflows || !config.roleTools || Object.values(config.roleTools).some(tools => !Array.isArray(tools) || tools.some(tool => typeof tool !== 'string'))) throw new Error('Explicit workflows and role tool policies are required')
@@ -66,9 +64,8 @@ export class SeamController {
     void pending.catch(() => { this.packages.delete(name) })
     return pending
   }
-  run(request: { runId: string; workflow: string; workspace: string; context: Data }, parent: Agent): Promise<{ runId: string; status: string }> {
+  run(request: { runId: string; workflow: string; workspace: string; context: Data }): Promise<{ runId: string; status: string }> {
     return this.track(async () => {
-      if (!parent) throw new Error('A calling dsh Agent is required to own the workflow')
       if (this.active.has(request.runId) || this.chats.has(request.runId)) throw new Error('Run is already owned')
       const bundle = await this.workflowPackage(request.workflow)
       await verifyPackageBindings(bundle, this.config.repository)
@@ -82,14 +79,22 @@ export class SeamController {
       const containerBackend = backendMode === 'container' ? new ContainerExecutionBackend(backendConfig as never, workspace) : undefined
       const bridge = new DomainBridge({ repository: this.config.repository, python: this.config.python, outputDir: store.directory, maxPromptBytes: this.config.maxPromptBytes, agentSkills: Object.fromEntries(Object.entries(workflow.agents ?? {}).map(([role, agent]) => [role, (agent as Data).runtime_skills as Data ?? {}])) })
       for (const phase of [...workflow.phases, ...Object.values(workflow.sub_workflows ?? {}).flatMap(loop => loop.phases)]) {
-        if ((phase.type ?? 'llm') === 'llm' && !Object.hasOwn(this.config.roleTools, phase.agent ?? '')) throw new Error(`Explicit tool policy missing: ${phase.agent}`)
+        if ((phase.type ?? 'llm') !== 'llm') continue
+        if (!Object.hasOwn(this.config.roleTools, phase.agent ?? '')) throw new Error(`Explicit tool policy missing: ${phase.agent}`)
+        if (!Object.hasOwn(this.config.roleModels, phase.agent ?? '')) throw new Error(`Pi model missing: ${phase.agent}`)
       }
       const release = await this.lease(workspace)
       let engine: NativeWorkflow | undefined
-      const runtime = new DshRuntime({ host: this.host, workspace, roleTools: this.config.roleTools, roleOptions: this.config.roleOptions, containerBackend, lifecycle: Object.fromEntries(Object.entries(workflow.agents ?? {}).map(([role, agent]) => [role, agent.lifecycle ?? 'persistent'])), render: execution => bridge.render(execution), onSessions: async () => { await engine?.checkpoint() }, onEvents: async (phase, events) => store.artifact(`${phase}-events`, events) })
+      const runtime = new PiRuntime({
+        workspace, sessionDir: join(store.directory, 'sessions'), containerBackend,
+        roleTools: this.config.roleTools, roleModels: this.config.roleModels,
+        lifecycle: Object.fromEntries(Object.entries(workflow.agents ?? {}).map(([role, agent]) => [role, agent.lifecycle ?? 'persistent'])),
+        render: execution => bridge.render(execution), onSessions: async () => { await engine?.checkpoint() },
+        onEvents: (phase, events) => store.artifact(`${phase}-events`, events),
+      })
       try {
         this.lifecycle.signal.throwIfAborted()
-        engine = new NativeWorkflow({ workflow, runtime, handlers: { builtin: bridge.builtin, shell: createShellPhase(containerBackend ?? new LocalExecutionBackend()) }, store, workspace, context: request.context, validate: (execution, result) => bridge.validate(execution, result), defaultTimeoutSeconds: this.config.defaultTimeoutSeconds, signal: this.lifecycle.signal, containerBackend: Boolean(containerBackend) }, this.workflowEngine, this.transport, parent, bundle)
+        engine = new NativeWorkflow({ workflow, runtime, handlers: { builtin: bridge.builtin, shell: createShellPhase(containerBackend ?? new LocalExecutionBackend()) }, store, workspace, context: request.context, validate: (execution, result) => bridge.validate(execution, result), defaultTimeoutSeconds: this.config.defaultTimeoutSeconds, signal: this.lifecycle.signal, containerBackend: Boolean(containerBackend) }, bundle)
         const done = engine.run().finally(async () => {
           try { await containerBackend?.close(new AbortController().signal) }
           finally { try { await release() } finally { this.active.delete(request.runId) } }
@@ -125,18 +130,24 @@ export class SeamController {
     let timer: ReturnType<typeof setTimeout> | undefined
     const timeout = new Promise<'timeout'>(resolve => { timer = setTimeout(() => resolve('timeout'), timeoutMs); timer.unref?.() })
     try {
-      const settled = active.done.then(() => 'done' as const, () => 'done' as const)
-      await Promise.race([settled, timeout])
+      const settled = await Promise.race([active.done, timeout])
+      if (settled !== 'timeout') return settled
     } finally { if (timer) clearTimeout(timer) }
     return this.status(runId)
   }
   restoreChat(runId: string): Promise<Record<string, string>> {
     return this.track(async () => {
       if (this.active.has(runId) || this.chats.has(runId)) throw new Error('Run is already owned')
-      const snapshot = await new RunStore(this.config.runRoot, runId).read()
+      const store = new RunStore(this.config.runRoot, runId)
+      const snapshot = await store.read()
+      if (snapshot.executionEngine !== 'seam-pi') throw new Error('Chat restoration requires a Pi run')
       if (snapshot.status === 'running') throw new Error('Run was not cleanly stopped; inspect locks and active processes before restoring chat')
       const release = await this.lease(await realpath(snapshot.workspace))
-      const runtime = new DshRuntime({ host: this.host, workspace: snapshot.workspace, roleTools: this.config.roleTools, roleOptions: this.config.roleOptions, resumeSessions: snapshot.sessions, render: async () => { throw new Error('Chat restoration cannot execute workflow phases') } })
+      const runtime = new PiRuntime({
+        workspace: snapshot.workspace, sessionDir: join(store.directory, 'sessions'),
+        roleTools: this.config.roleTools, roleModels: this.config.roleModels, resumeSessions: snapshot.sessions,
+        render: async () => { throw new Error('Chat restoration cannot execute workflow phases') },
+      })
       try {
         const sessions = await runtime.restore(this.lifecycle.signal)
         this.chats.set(runId, { runtime, release })

@@ -1,6 +1,7 @@
 from pathlib import Path
 import os
 import subprocess
+import sys
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -41,7 +42,7 @@ def test_operator_launcher_rejects_missing_task_files(tmp_path: Path) -> None:
     assert "definition.json" in result.stderr
 
 
-def test_operator_launcher_uses_v3_default_port_and_bypasses_loopback_proxy(
+def test_operator_launcher_starts_pi_directly_and_preserves_loopback_proxy_exclusions(
     tmp_path: Path,
 ) -> None:
     task = tmp_path / "level1" / "Abs"
@@ -52,18 +53,28 @@ def test_operator_launcher_uses_v3_default_port_and_bypasses_loopback_proxy(
     bench.mkdir()
     (bench / "pyproject.toml").write_text("[project]\nname='bench'\n", encoding="utf-8")
     capture = tmp_path / "captured.txt"
-    fake_python = tmp_path / "python"
-    fake_python.write_text(
+    # Exercise the launcher without requiring Node, an npm build or a model in pytest.
+    launcher = tmp_path / "src/scripts/run_operator.sh"
+    launcher.parent.mkdir(parents=True)
+    launcher.write_bytes(LAUNCHER.read_bytes())
+    entry = tmp_path / "plugins/pi-seam/dist/operator.js"
+    entry.parent.mkdir(parents=True)
+    entry.touch()
+    node = tmp_path / "node"
+    node.write_text(
         "#!/bin/sh\n"
-        "printf 'NO_PROXY=%s\\nno_proxy=%s\\nBARRIER=%s\\n' \"$NO_PROXY\" \"$no_proxy\" \"$SEAM_TOOL_BARRIER_STALL_TIMEOUT_S\" > \"$CAPTURE\"\n"
+        "printf 'NO_PROXY=%s\\nno_proxy=%s\\nURL=%s\\n' \"$NO_PROXY\" \"$no_proxy\" \"$SEAM_BASE_URL\" > \"$CAPTURE\"\n"
         "printf 'ARG=%s\\n' \"$@\" >> \"$CAPTURE\"\n",
         encoding="utf-8",
     )
-    fake_python.chmod(0o755)
+    node.chmod(0o755)
+    (tmp_path / "bwrap").symlink_to(node)
     env = os.environ.copy()
     env.update(
         {
-            "PYTHON": str(fake_python),
+            "PATH": f"{tmp_path}:{env['PATH']}",
+            "SEAM_BASE_URL": "http://127.0.0.1:8002/v1",
+            "SEAM_PYTHON": sys.executable,
             "CAPTURE": str(capture),
             "NO_PROXY": "existing-no-proxy",
             "no_proxy": "existing-lower-proxy",
@@ -73,11 +84,15 @@ def test_operator_launcher_uses_v3_default_port_and_bypasses_loopback_proxy(
     result = subprocess.run(
         [
             "bash",
-            str(LAUNCHER),
+            str(launcher),
             str(task),
             str(bench),
             "--target-soc",
             "Ascend910B3",
+            "--operator-constraints",
+            str(ROOT / "docs/operator_constraints.example.json"),
+            "--run-id",
+            "pi-launch",
             "--operator-output-dir",
             str(tmp_path / "operator-output"),
         ],
@@ -95,7 +110,7 @@ def test_operator_launcher_uses_v3_default_port_and_bypasses_loopback_proxy(
     assert "127.0.0.1" in captured
     assert "localhost" in captured
     assert "::1" in captured
-    assert "http://127.0.0.1:4096" in captured
-    assert "900" in captured
-    assert "--opencode-message-timeout" in captured
-    assert "BARRIER=180" in captured
+    assert "URL=http://127.0.0.1:8002/v1" in captured
+    assert f"ARG={entry}\nARG=pi-launch\nARG={tmp_path}/operator-output/workspace\n" in captured
+    assert "ARG=Ascend910B3\nARG=level1\n" in captured
+    assert "--patch" not in captured

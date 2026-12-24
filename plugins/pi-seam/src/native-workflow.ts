@@ -1,23 +1,20 @@
 import { createHash } from 'node:crypto'
 import { realpath } from 'node:fs/promises'
-import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { WorkflowEngine, WorkflowRun } from '@deepseek-ai/dsh-workflow'
 import { generateWorkflow, type CompiledWorkflow } from './workflow-compiler.js'
 import { executePhase } from './phase-executor.js'
 import { executeWorkflowHooks } from './hooks.js'
-import { WorkflowTransport, type WorkflowCommand } from './workflow-transport.js'
+import { runWorkflowWorker, type WorkflowCommand } from './workflow-transport.js'
 import type { EngineOptions } from './engine.js'
-import type { Data, Phase, Result, RunSnapshot, Scope } from './types.js'
+import type { Data, RunSnapshot } from './types.js'
 
 export class NativeWorkflow {
   private readonly cancellation = new AbortController()
   private snapshot?: RunSnapshot
-  private native?: WorkflowRun
   private started = false
   private compiled?: CompiledWorkflow
-  constructor(private readonly options: EngineOptions, private readonly engine: WorkflowEngine, private readonly transport: WorkflowTransport, private readonly parent: Agent, private readonly bundle?: CompiledWorkflow & { id?: string }) {}
+  constructor(private readonly options: EngineOptions, private readonly bundle?: CompiledWorkflow & { id?: string }) {}
   status(): RunSnapshot | undefined { return this.snapshot && structuredClone(this.snapshot) }
-  cancel(): void { this.cancellation.abort(new Error('Workflow cancelled')); this.native?.cancel('SEAM workflow cancelled') }
+  cancel(): void { this.cancellation.abort(new Error('Workflow cancelled')) }
   async checkpoint(): Promise<void> {
     if (!this.snapshot) return
     this.snapshot.sessions = this.options.runtime.sessions()
@@ -43,22 +40,23 @@ export class NativeWorkflow {
     }
     if (command.action === 'checkpoint' || command.action === 'hooks') {
       if (!command.state || typeof command.state !== 'object' || Array.isArray(command.state)) throw new Error('Checkpoint state must be an object')
-      snapshot.state = structuredClone(command.state as Data)
+      snapshot.state = command.state
       if (command.action === 'hooks') {
         if (command.point !== 'workflow_start') throw new Error('Only workflow_start is callable from the script')
         await this.hooks('workflow_start')
+        return { state: snapshot.state }
       } else {
         if (typeof command.currentPhase !== 'string') throw new Error('Checkpoint phase is required')
         snapshot.currentPhase = command.currentPhase
         await this.checkpoint()
+        return {}
       }
-      return { state: snapshot.state }
     }
+    if (command.action !== 'step') throw new Error('Unknown workflow operation')
     const phase = typeof command.phaseId === 'string' && this.compiled && Object.hasOwn(this.compiled.stages, command.phaseId) ? this.compiled.stages[command.phaseId] : undefined
     if (!phase || ['loop', 'dispatch'].includes(phase.type ?? 'llm')) throw new Error('Unknown leaf phase')
     if (!command.scope || typeof command.scope !== 'object' || Array.isArray(command.scope)) throw new Error('Phase scope is required')
-    const scope = structuredClone(command.scope) as Scope
-    const execution = { runId: snapshot.runId, workspace: snapshot.workspace, phase: phase as Phase, input: command.input as Data, scope, signal }
+    const execution = { runId: snapshot.runId, workspace: snapshot.workspace, phase: structuredClone(phase), input: command.input, scope: structuredClone(command.scope), signal }
     const handler = !phase.type || phase.type === 'llm' ? this.options.runtime.execute.bind(this.options.runtime) : this.options.handlers[phase.type]
     if (!handler) throw new Error(`No leaf handler: ${phase.type}`)
     return await executePhase(execution, handler, this.options.validate, (name, value) => this.options.store.artifact(name, value), this.options.defaultTimeoutSeconds) as unknown as Data
@@ -71,25 +69,20 @@ export class NativeWorkflow {
     const script = this.compiled.script
     const signal = this.options.signal ? AbortSignal.any([this.cancellation.signal, this.options.signal]) : this.cancellation.signal
     await this.options.store.acquire()
-    let binding: ReturnType<WorkflowTransport['bind']> | undefined
     let result: RunSnapshot | undefined
     try {
-      this.snapshot = { format: 1, runId: this.options.store.runId, workflow: this.options.workflow.name, workflowHash: createHash('sha256').update(JSON.stringify(this.options.workflow)).digest('hex'), workspace: await realpath(this.options.workspace), status: 'running', state: {}, context: structuredClone(this.options.context), sessions: this.options.runtime.sessions(), executionEngine: 'dsh-workflow' }
+      this.snapshot = { format: 1, runId: this.options.store.runId, workflow: this.options.workflow.name, workflowHash: createHash('sha256').update(JSON.stringify(this.options.workflow)).digest('hex'), workspace: await realpath(this.options.workspace), status: 'running', state: {}, context: structuredClone(this.options.context), sessions: this.options.runtime.sessions(), executionEngine: 'seam-pi' }
       if (this.bundle?.id) this.snapshot.workflowPackageId = this.bundle.id
       await this.checkpoint()
-      await this.options.store.artifact('dsh-script', { engine: 'dsh-workflow', script, sha256: createHash('sha256').update(script).digest('hex'), workflow: this.options.workflow })
+      await this.options.store.artifact('workflow-script', { engine: this.snapshot.executionEngine, script, sha256: createHash('sha256').update(script).digest('hex'), workflow: this.options.workflow })
       signal.throwIfAborted()
-      binding = this.transport.bind(this.parent, (command, callerSignal) => this.operation(command, AbortSignal.any([signal, callerSignal])))
-      this.native = this.engine.start({ script, meta: { name: this.options.workflow.name, description: 'Compiled SEAM workflow' }, args: { context: this.options.context, token: binding.token, outputDir: this.options.store.directory }, subagentProvider: this.transport.name, parent: this.parent, signal })
-      this.snapshot.dshWorkflowId = this.native.id
-      await this.checkpoint()
-      await this.options.store.artifact('dsh-run', { id: this.native.id, provider: this.transport.name })
-      const nativeResult = await this.native.result
-      await this.options.store.artifact('dsh-result', nativeResult)
-      if (nativeResult.stopReason !== 'completed') throw new Error(nativeResult.error ?? `dsh workflow ended: ${nativeResult.stopReason}`)
+      await this.options.store.artifact('workflow-run', { runId: this.snapshot.runId, engine: this.snapshot.executionEngine, worker: 'node:worker_threads', workflowPackageId: this.snapshot.workflowPackageId })
+      const nativeResult = await runWorkflowWorker(script, { context: this.snapshot.context, outputDir: this.options.store.directory }, signal, (command, callerSignal) => this.operation(command, callerSignal))
+      await this.options.store.artifact('workflow-result', nativeResult)
       signal.throwIfAborted()
-      const value = nativeResult.value as Data
-      if (!value || !['complete', 'failed', 'blocked'].includes(String(value.status)) || !value.state || typeof value.state !== 'object' || Array.isArray(value.state)) throw new Error('Invalid dsh workflow final result')
+      if (nativeResult.stopReason !== 'completed') throw new Error(nativeResult.error)
+      const value = nativeResult.value
+      if (!value || !['complete', 'failed', 'blocked'].includes(String(value.status)) || !value.state || typeof value.state !== 'object' || Array.isArray(value.state)) throw new Error('Invalid workflow final result')
       this.snapshot.status = value.status as RunSnapshot['status']
       this.snapshot.state = value.state as Data
       if (typeof value.terminal === 'string') this.snapshot.terminal = value.terminal
@@ -99,9 +92,6 @@ export class NativeWorkflow {
       this.snapshot.error = error instanceof Error ? error.message : String(error)
     } finally {
       try {
-        try { await this.native?.dispose() }
-        catch (error) { this.fail(`dsh cleanup failed: ${String(error)}`) }
-        await binding?.release()
         try { if (this.snapshot) await this.hooks('workflow_end') }
         catch (error) { this.fail(`Critical workflow_end hook failed: ${String(error)}`) }
         try { await this.options.runtime.dispose() }
