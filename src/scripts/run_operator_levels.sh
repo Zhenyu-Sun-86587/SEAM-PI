@@ -44,7 +44,7 @@ while [[ $# -gt 0 ]]; do
         --output-root) [[ $# -ge 2 ]] || { echo "--output-root requires a path" >&2; exit 2; }; OUTPUT_ROOT="$2"; shift 2 ;;
         --target-soc) [[ $# -ge 2 ]] || { echo "--target-soc requires a value" >&2; exit 2; }; TARGET_SOC="$2"; shift 2 ;;
         --operator-constraints) [[ $# -ge 2 ]] || { echo "--operator-constraints requires a path" >&2; exit 2; }; POLICY_PATH="$2"; shift 2 ;;
-        --provider|--model|--base-url|--api-key-env|--phase-timeout|--server-url|--agent|--max-iter|--message-timeout|--tool-barrier-timeout)
+        --provider|--model|--base-url|--api-key-env|--phase-timeout|--max-iter)
             [[ -n ${2:-} ]] || { echo "$1 requires a value" >&2; exit 2; }
             operator_options+=("$1" "$2"); shift 2 ;;
         -h|--help) usage; exit 0 ;;

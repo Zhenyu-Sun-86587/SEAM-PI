@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
-import { DomainBridge } from '../src/bridge.js'
+import { parse } from 'yaml'
+import { DomainBridge, supportedValidators } from '../src/bridge.js'
 import { failureEvidence } from '../src/evidence.js'
-import type { Data, Execution } from '../src/types.js'
+import { resolve } from '../src/expressions.js'
+import type { Data, Execution, Workflow } from '../src/types.js'
 
 const repository = fileURLToPath(new URL('../../../', import.meta.url))
 const python = process.env.SEAM_TEST_PYTHON ?? 'python3'
@@ -82,16 +83,21 @@ test('evaluation cannot consume missing or stale candidates', async context => {
   assert.equal((await call('operator_kernelbench_eval')).output.failure_category, 'stale_candidate')
 })
 
-test('prompt bundles round artifacts and suggestions together, with an explicit size failure', async context => {
+test('over-budget prompts retain artifacts and suggestions from the last two rounds', async context => {
   const { root, bridge, execution } = await fixture(context)
   execution.phase = { id: 'repair', agent: 'fixer', prompt_template: 'repair_operator_fixer_kernelbench_ascendc' }
-  execution.scope.loop_history = [{ iteration: 1, outputs: { artifact: { sha256: 'fixture-sha' }, error_analysis: { recommendation: 'inspect the actual source types' } } }]
+  execution.scope.loop_history = [
+    { iteration: 1, status: 'old-round' },
+    { iteration: 2, outputs: { artifact: { sha256: 'fixture-sha' } } },
+    { iteration: 3, outputs: { error_analysis: { recommendation: 'inspect the actual source types' } } },
+  ]
   const prompt = await bridge.render(execution)
-  assert.ok(prompt.includes('fixture-sha'))
-  assert.ok(prompt.includes('inspect the actual source types'))
+  assert.match(prompt, /old-round/)
   const limited = new DomainBridge({ repository, python, outputDir: root, maxPromptBytes: 10 })
   const oversized = await limited.render(execution)
-  assert.ok(oversized.includes('fixture-sha'), 'an over-budget prompt is still rendered and sent')
+  assert.doesNotMatch(oversized, /old-round/)
+  assert.match(oversized, /fixture-sha/)
+  assert.match(oversized, /inspect the actual source types/)
 })
 
 test('timeout analysis prompt exposes process metadata and workload-matched profiles', async context => {
@@ -140,27 +146,33 @@ test('timeout analysis prompt exposes process metadata and workload-matched prof
   assert.ok(prompt.includes('partial_trace'))
 })
 
-test('project prompt rendering receives generic phase, project, mapped input and prior state', async context => {
+test('all KernelBench templates render with workflow mappings and prior phase evidence', async context => {
   const { bridge, execution } = await fixture(context)
-  execution.phase = { id: 'phase_0_env_detect', name: 'Environment detection', prompt_template: 'phase_0_env_detect', type: 'llm' }
-  execution.scope.context.PROJECT_DIR = execution.workspace
-  execution.scope.state.previous = { result: 'prior phase' }
-  execution.input.extra_context = 'mapped value'
-  const prompt = await bridge.render(execution)
-  assert.match(prompt, /Environment detection/)
-  assert.match(prompt, new RegExp(execution.workspace.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
-  assert.match(prompt, /mapped value/)
-  assert.match(prompt, /prior phase/)
+  const workflow = parse(await readFile(join(repository, 'src/workflows/npu_kernelbench_custom_op.yaml'), 'utf8')) as Workflow
+  const phases = [...workflow.phases, ...Object.values(workflow.sub_workflows ?? {}).flatMap(loop => loop.phases)]
+  const prompts = phases.filter(phase => phase.prompt_template)
+  assert.equal(new Set(prompts.map(phase => phase.prompt_template)).size, 6)
+  execution.scope.state.phase_0_operator_env_detect = { operator_name: 'mapped-operator', workload_summary: { dtype: 'fixture-dtype' } }
+  for (const phase of prompts) {
+    const input = resolve(phase.input_mapping, execution.scope) as Data
+    const prompt = await bridge.render({ ...execution, phase, input })
+    assert.match(prompt, /fixture-dtype/, phase.id)
+    if (phase.id === 'phase_2_operator_analysis') assert.match(prompt, /Operator name: `mapped-operator`/)
+  }
 })
 
-test('project repair classification validator uses the fixed repair-role contract', async context => {
+test('the bridge supports exactly the installed operator validators', async context => {
   const { bridge, execution } = await fixture(context)
-  execution.phase.validator = 'repair_classification'
-  const valid = await bridge.validate(execution, { status: 'success', output: { category: 'dependency', root_cause: 'version mismatch', suggested_fix: 'pin package', repair_role: 'dependency_fixer' } })
-  assert.equal(valid.status, 'success')
-  const invalid = await bridge.validate(execution, { status: 'success', output: { category: '', root_cause: '', suggested_fix: '', repair_role: 'unknown' } })
-  assert.equal(invalid.status, 'failure')
-  assert.equal((invalid.output.validation_errors as string[]).length, 4)
+  const files = await readdir(join(repository, 'src/validators'))
+  const installed = files.filter(file => /^validate_operator_\w+\.py$/.test(file)).map(file => file.slice('validate_'.length, -3))
+  assert.deepEqual(supportedValidators, new Set(installed))
+  for (const validator of installed) {
+    execution.phase.validator = validator
+    const invalid = await bridge.validate(execution, { status: 'success', output: {} })
+    assert.equal(invalid.status, 'failure', validator)
+  }
+  execution.phase.validator = 'unknown'
+  await assert.rejects(bridge.validate(execution, { status: 'success', output: {} }), /Validator not migrated/)
 })
 
 test('operator error analysis validator is available through the bridge without requiring a probe', async context => {
@@ -179,18 +191,20 @@ test('operator error analysis validator is available through the bridge without 
   assert.ok((invalid.output.validation_errors as string[]).some(error => error.includes('repair_role')))
 })
 
-test('operator failure evidence agrees with Python without diagnostic string heuristics', () => {
-  const cases: Data[] = [
-    {},
-    { last_error: 'compile failed', evaluate_operator: { status: 'failed', errors: ['bad type'], summary: { passed: false } } },
-    { script_command: 'build', script_exit_code: 1, script_duration: 0.5, script_stderr: 'compiler evidence\n'.repeat(400), candidate: { path: 'solution.json', sources: [{ value: 'x'.repeat(600), raw_response: 'excluded' }] } },
-  ]
-  const expected = JSON.parse(execFileSync(python, ['-c', `
-import json, sys
-sys.path.insert(0, sys.argv[1] + '/src')
-from core.workflow_executor import WorkflowExecutor
-json.dump([WorkflowExecutor._build_failure_evidence(case) for case in json.load(sys.stdin)], sys.stdout)
-`, repository], { input: JSON.stringify(cases), encoding: 'utf8' }))
-  assert.deepEqual(cases.map(failureEvidence), expected)
-  assert.ok(failureEvidence({ script_stdout: 'unclassified raw evidence' }).includes('unclassified raw evidence'))
+test('operator failure evidence prioritizes stderr, bounds output and excludes raw responses', () => {
+  assert.match(failureEvidence({}), /no captured output/)
+  const error = failureEvidence({ last_error: 'compile failed', evaluate_operator: { status: 'failed', errors: ['bad type'], summary: { passed: false } } })
+  assert.match(error, /compile failed/)
+  assert.match(error, /bad type/)
+  assert.match(error, /"passed": false/)
+  assert.match(failureEvidence({ script_stdout: 'unclassified raw evidence', last_error: 'earlier' }), /unclassified raw evidence/)
+  const evidence = failureEvidence({
+    script_command: 'build', script_exit_code: 1, script_duration: 0.5,
+    script_stderr: 'discarded' + 'x'.repeat(4497) + 'end', script_stdout: 'ignored',
+    candidate: { path: 'solution.json', raw_response: 'excluded', sources: [{ value: 'source code' }] },
+  })
+  assert.match(evidence, /Command: build\n- Exit Code: 1\n- Duration Seconds: 0\.5/)
+  assert.ok(evidence.includes('x'.repeat(4497) + 'end'))
+  assert.match(evidence, /solution\.json/)
+  assert.doesNotMatch(evidence, /discarded|ignored|raw_response|excluded|source code/)
 })

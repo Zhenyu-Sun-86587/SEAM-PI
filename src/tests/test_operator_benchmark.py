@@ -3,7 +3,9 @@
 import json
 from pathlib import Path
 
-from core.config import load_workflow
+import pytest
+import yaml
+
 from core.operator_benchmark import (
     _classify_timeout,
     _evaluator_lock_path,
@@ -22,6 +24,14 @@ from core.operator_benchmark import (
 from validators.validate_operator_env_detect import validate as validate_env
 from validators.validate_operator_evaluation import validate as validate_evaluation
 from validators.validate_operator_error_analysis import validate as validate_error_analysis
+
+SRC_DIR = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def workflow() -> dict:
+    path = SRC_DIR / "workflows" / "npu_kernelbench_custom_op.yaml"
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
 def test_operator_error_analysis_contract_accepts_no_probe_and_rejects_bad_role() -> None:
@@ -48,10 +58,8 @@ def test_operator_error_analysis_contract_accepts_no_probe_and_rejects_bad_role(
     assert any("repair_role" in error for error in result["errors"])
 
 
-def test_kernelbench_workflow_combines_generation_evaluation_and_repair_loop() -> None:
-    workflow = load_workflow("src/workflows/npu_kernelbench_custom_op.yaml")
-
-    assert [phase.id for phase in workflow.phases] == [
+def test_kernelbench_workflow_combines_generation_evaluation_and_repair_loop(workflow: dict) -> None:
+    assert [phase["id"] for phase in workflow["phases"]] == [
         "phase_0_operator_env_detect",
         "phase_1_operator_runtime_detect",
         "phase_1_5_operator_runtime_configure",
@@ -59,8 +67,8 @@ def test_kernelbench_workflow_combines_generation_evaluation_and_repair_loop() -
         "phase_3_custom_op_prepare",
         "phase_4_operator_report",
     ]
-    generation_loop = workflow.sub_workflows["operator_repair_loop"]
-    phases = {phase["id"]: phase for phase in generation_loop.phases}
+    generation_loop = workflow["sub_workflows"]["operator_repair_loop"]
+    phases = {phase["id"]: phase for phase in generation_loop["phases"]}
     order = list(phases)
     assert phases["initialize_operator_artifact"]["operation"] == "operator_artifact_initialize"
     assert phases["validate_operator_artifact"]["operation"] == "operator_artifact_validate"
@@ -97,26 +105,25 @@ def test_kernelbench_workflow_combines_generation_evaluation_and_repair_loop() -
     assert phases["pack_repaired_operator"]["params"]["producer"] == "fix_operator"
     assert phases["pack_repaired_operator"]["condition"] == phases["fix_operator"]["condition"]
     assert order.index("fix_operator") < order.index("pack_repaired_operator")
-    assert "$.error_analysis.repair_role == 'none'" in generation_loop.stop_conditions[2]["condition"]
+    assert "$.error_analysis.repair_role == 'none'" in generation_loop["stop_conditions"][2]["condition"]
 
 
-def test_kernelbench_agents_share_path_only_documentation() -> None:
-    workflow = load_workflow("src/workflows/npu_kernelbench_custom_op.yaml")
-    analysis = next(
-        phase for phase in workflow.phases if phase.id == "phase_2_operator_analysis"
+def test_kernelbench_agents_share_path_only_documentation(workflow: dict) -> None:
+    skills = next(
+        phase["runtime_skills"] for phase in workflow["phases"]
+        if phase["id"] == "phase_2_operator_analysis"
     )
-    assert analysis.runtime_skills is not None
-    assert analysis.runtime_skills.include == ["cuda-custom-op-to-npu-custom-op", "npu-kernelbench-numerics", "ascendc-event-sync"]
-    assert analysis.runtime_skills.inject_full is False
-    assert analysis.runtime_skills.missing == "error"
+    assert skills["include"] == ["cuda-custom-op-to-npu-custom-op", "npu-kernelbench-numerics", "ascendc-event-sync"]
+    assert skills["inject_full"] is False
+    assert skills["missing"] == "error"
 
     phases = {
         phase["id"]: phase
-        for phase in workflow.sub_workflows["operator_repair_loop"].phases
+        for phase in workflow["sub_workflows"]["operator_repair_loop"]["phases"]
     }
     for phase_id in ("prepare_operator", "fix_operator"):
         config = phases[phase_id]["runtime_skills"]
-        assert config["include"] == analysis.runtime_skills.include
+        assert config["include"] == skills["include"]
         # The fixer gets the full numerical rules; prepare only the summary.
         assert config["inject_full"] is (phase_id == "fix_operator")
         assert config["missing"] == "error"
@@ -445,29 +452,46 @@ def test_failing_workload_digest_keeps_every_failure() -> None:
     assert failing[0]["uuid"] == "w0"
 
 
-def test_validate_real_gelu_task() -> None:
-    task_dir = Path(
-        "/Users/yiding/code/ascendc-kernelgen-data-master-npu-kernelbench-"
-    ) / "npu-kernelbench/data/kernel_generator/level1/GELU"
+@pytest.fixture
+def gelu_task(tmp_path: Path) -> Path:
+    task_dir = tmp_path / "level1" / "GELU"
+    task_dir.mkdir(parents=True)
+    definition = {
+        "name": "GELU",
+        "inputs": {"x": {"description": "Input tensor"}},
+        "outputs": {"y": {"description": "GELU activation"}},
+        "reference": "import torch\n\ndef run(x):\n    return torch.nn.functional.gelu(x)\n",
+    }
+    workloads = [
+        {"uuid": "case-001", "inputs": {"x": {"shape": [8], "dtype": "float32"}}},
+        {"uuid": "case-002", "inputs": {"x": {"shape": [2, 16], "dtype": "float16"}}},
+    ]
+    (task_dir / "definition.json").write_text(json.dumps(definition), encoding="utf-8")
+    (task_dir / "workload.jsonl").write_text(
+        "".join(json.dumps(case) + "\n" for case in workloads), encoding="utf-8"
+    )
+    return task_dir
 
-    result = validate_operator_task(task_dir)
+
+def test_validate_gelu_task(gelu_task: Path) -> None:
+    result = validate_operator_task(gelu_task)
 
     assert result["validation_passed"] is True
     assert result["operator_name"] == "GELU"
-    assert result["workload_count"] == 50
+    assert result["level"] == "level1"
+    assert result["workload_count"] == 2
+    assert result["workload_summary"]["dtypes"] == {"float32": 1, "float16": 1}
     assert validate_env(
-        {"operator_task_dir": str(task_dir), "solution_type": "ascendc"}
+        {"operator_task_dir": str(gelu_task), "solution_type": "ascendc"}
     )["passed"]
 
 
-def test_non_ascendc_solution_type_is_rejected() -> None:
-    task_dir = Path(
-        "/Users/yiding/code/ascendc-kernelgen-data-master-npu-kernelbench-"
-    ) / "npu-kernelbench/data/kernel_generator/level1/GELU"
-
-    assert validate_env(
-        {"operator_task_dir": str(task_dir), "solution_type": "triton"}
-    )["passed"] is False
+def test_non_ascendc_solution_type_is_rejected(gelu_task: Path) -> None:
+    result = validate_env(
+        {"operator_task_dir": str(gelu_task), "solution_type": "triton"}
+    )
+    assert result["passed"] is False
+    assert any("solution_type" in error for error in result["errors"])
 
 
 def test_task_without_reference_is_rejected(tmp_path: Path) -> None:
@@ -616,9 +640,8 @@ def test_evaluation_runtime_isolated_from_base_runtime(tmp_path: Path) -> None:
 
 
 def test_kernelbench_repair_prompt_uses_injected_text_not_evidence_paths() -> None:
-    prompt = Path("src/prompts/repair_operator_fixer_kernelbench_ascendc.md").read_text(
-        encoding="utf-8"
-    )
+    path = SRC_DIR / "prompts" / "repair_operator_fixer_kernelbench_ascendc.md"
+    prompt = path.read_text(encoding="utf-8")
 
     assert "{operator_definition_text}" in prompt
     assert "{operator_workload_text}" in prompt

@@ -273,7 +273,7 @@ def main() -> int:
     parser.add_argument("--probe", action="store_true", help="run isolated probe + tiny bisection in explain_failure")
     parser.add_argument("--no-sanitize", action="store_true", help="disable conditional mssanitizer on E1_runtime failures")
     parser.add_argument("--no-notes", action="store_true", help="do not append failure-card to notes.md")
-    parser.add_argument("--no-agent", "--no-dsh", action="store_true", help="use the deterministic report only")
+    parser.add_argument("--no-agent", action="store_true", help="use the deterministic report only")
     parser.add_argument("--timeout", type=int, default=240)
     add_model_arguments(parser)
     args = parser.parse_args()

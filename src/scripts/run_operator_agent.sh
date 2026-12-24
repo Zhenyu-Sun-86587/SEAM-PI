@@ -35,8 +35,6 @@ Options:
   --build-gate-timeout SEC   Final build gate bootstrap timeout (default SEAM_BUILD_GATE_TIMEOUT or 600)
   --bash-timeout-ms MS       Default bash timeoutMs (default SEAM_BASH_TIMEOUT_MS or 120000)
   --bash-max-timeout-ms MS   Max bash timeoutMs (default max(task-budget, full-timeout)*1000)
-  --profile NAME             Accepted for compatibility; ignored
-  --ensure-key               Export a key from /root/.local/share/opencode/auth.json
   --resume                   Continue in existing workspace (preserve sources/checkpoints/notes/analysis)
   --eval-only                Skip agent run; only run final build gate, full eval, diagnosis, and triage
   --skip-ref-audit           Skip pre-flight reference_audit.py
@@ -70,7 +68,6 @@ REF_AUDIT_LIMIT="${SEAM_REF_AUDIT_LIMIT:-4}"
 BUILD_GATE_TIMEOUT="${SEAM_BUILD_GATE_TIMEOUT:-600}"
 BASH_TIMEOUT_MS="${SEAM_BASH_TIMEOUT_MS:-120000}"
 BASH_MAX_TIMEOUT_MS="${SEAM_BASH_MAX_TIMEOUT_MS:-}"
-ENSURE_KEY=0
 RESUME=0
 EVAL_ONLY=0
 SKIP_REF_AUDIT=0
@@ -103,8 +100,6 @@ while [[ $# -gt 0 ]]; do
     --build-gate-timeout) BUILD_GATE_TIMEOUT="$2"; shift 2 ;;
     --bash-timeout-ms) BASH_TIMEOUT_MS="$2"; shift 2 ;;
     --bash-max-timeout-ms) BASH_MAX_TIMEOUT_MS="$2"; shift 2 ;;
-    --profile) shift 2 ;;
-    --ensure-key) ENSURE_KEY=1; shift ;;
     --resume) RESUME=1; shift ;;
     --eval-only) EVAL_ONLY=1; RESUME=1; shift ;;
     --skip-ref-audit) SKIP_REF_AUDIT=1; shift ;;
@@ -251,9 +246,6 @@ else
     --task "$WORKSPACE" --output "$WORKSPACE/task_card" --kb-db "$KB_DB_PATH" --upgrade-if-stale >> "$OUT/agent.log" 2>&1 || true
 fi
 
-if [[ "$ENSURE_KEY" == "1" && -z "${!API_KEY_ENV:-}" ]]; then
-  export "$API_KEY_ENV=$(python3 -c "import json;print(json.load(open('/root/.local/share/opencode/auth.json'))['deepseek']['key'])")"
-fi
 if [[ "$EVAL_ONLY" != "1" && -z "${!API_KEY_ENV:-}" ]]; then
   echo "API key env $API_KEY_ENV is empty" >&2
   exit 2

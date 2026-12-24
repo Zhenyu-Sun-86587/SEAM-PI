@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 736 508" role="img" aria-labelledby="title desc">
+  <title id="title">SEAM 控制阶段转移，Pi 执行模型任务</title>
+  <desc id="desc">左侧为工作流和单会话的依赖边界，右侧为 KernelBench 算子工作流。评测通过才进入报告阶段，报告失败仍结束流程。</desc>
+  <style>
+    svg { --ink:var(--foreground,#172b39); --paper:var(--background,#fff); --line:var(--border,#c7d1d8); --dim:var(--muted-foreground,#536470); --route:var(--chart-1,#086c83) }
+    text { font:13px system-ui,sans-serif; fill:var(--ink); text-anchor:middle }
+    .heading { font-size:15px; font-weight:600; text-anchor:start }
+    rect { fill:var(--paper); stroke:var(--line); rx:6px }
+    .main rect { stroke:var(--route) }
+    .edge,.branch { fill:none; stroke:var(--route); stroke-width:1.6; marker-end:url(#arrow) }
+    .branch { stroke:var(--dim); stroke-width:1.2; stroke-dasharray:4 3; marker-end:url(#other) }
+    .label { font-size:11.5px; fill:var(--dim); paint-order:stroke; stroke:var(--paper); stroke-width:4; stroke-linejoin:round }
+    .caption { font-size:12px; fill:var(--dim) }
+  </style>
+  <defs>
+    <marker id="arrow" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path fill="var(--route)" d="M0 0L8 4L0 8Z"/></marker>
+    <marker id="other" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path fill="var(--dim)" d="M0 0L8 4L0 8Z"/></marker>
+  </defs>
+  <rect width="736" height="508" style="stroke:none;rx:0"/>
+  <g id="dependencies">
+    <text class="heading" x="12" y="23">执行依赖</text>
+    <g class="main">
+      <rect x="12" y="42" width="336" height="44"/>
+      <text x="180" y="60">工作流入口 · run_operator.sh</text>
+      <text class="caption" x="180" y="77">批量入口 run_operator_levels.sh 逐任务调用</text>
+      <path class="edge" d="M180 86V122"/><text class="label" x="180" y="107">提交任务和上下文</text>
+      <rect x="12" y="123" width="336" height="47"/>
+      <text x="180" y="142">SEAM · SeamController</text>
+      <text class="caption" x="180" y="160">加载工作流包，管理工作区、快照和会话</text>
+      <path class="edge" d="M180 170V206"/><text class="label" x="180" y="191">为任务启动工作线程</text>
+      <rect x="12" y="207" width="336" height="47"/>
+      <text x="180" y="226">Node worker · 执行 YAML 编译产物</text>
+      <text class="caption" x="180" y="244">决定阶段顺序、修复次数和终态</text>
+      <path class="edge" d="M93 254V294"/><text class="label" x="93" y="278">请求宿主执行模型阶段</text>
+      <path class="edge" d="M267 254V294"/><text class="label" x="267" y="278">请求宿主执行内置操作</text>
+      <rect x="12" y="295" width="162" height="48"/>
+      <text x="93" y="315">Pi SDK · 1.11.0</text><text class="caption" x="93" y="333">模型、工具、角色会话</text>
+      <rect x="186" y="295" width="162" height="48"/>
+      <text x="267" y="315">Python bridge</text><text class="caption" x="267" y="333">任务、打包、评测</text>
+      <path class="edge" d="M267 343V377"/><text class="label" x="267" y="364">调用评测器</text>
+      <rect x="186" y="378" width="162" height="42"/>
+      <text x="267" y="395">KernelBench</text><text class="caption" x="267" y="412">CANN · Ascend NPU</text>
+    </g>
+    <path class="branch" d="M93 378V344"/><text class="label" x="93" y="364">直接调用</text>
+    <rect x="12" y="378" width="162" height="42"/>
+    <text x="93" y="395">独立单会话</text><text class="caption" x="93" y="412">run_operator_agent.sh</text>
+    <text class="caption" x="180" y="457">模型阶段也通过 Python 加载模板、技能和校验器。</text>
+    <text class="caption" x="180" y="479">单会话有自己的评测流程，不经过 YAML 状态机。</text>
+  </g>
+  <g id="states" transform="translate(376 0)">
+    <text class="heading" x="12" y="23">KernelBench 工作流</text>
+    <g class="main">
+      <rect x="12" y="42" width="160" height="34"/><text x="92" y="64">P0　校验任务</text>
+      <path class="edge" d="M92 76V105"/><text class="label" x="92" y="95">通过</text>
+      <rect x="12" y="106" width="160" height="34"/><text x="92" y="128">P1　探测环境</text>
+      <path class="edge" d="M92 140V169"/><text class="label" x="92" y="159">成功或失败</text>
+      <rect x="12" y="170" width="160" height="34"/><text x="92" y="192">P1.5　配置环境</text>
+      <path class="edge" d="M92 204V233"/><text class="label" x="92" y="223">成功</text>
+      <rect x="12" y="234" width="160" height="34"/><text x="92" y="256">P2　分析算子</text>
+      <path class="edge" d="M92 268V297"/><text class="label" x="92" y="287">成功</text>
+      <rect x="12" y="298" width="160" height="54"/><text x="92" y="319">P3　准备、评测、修复</text>
+      <text class="caption" x="92" y="339">最多 5 轮</text>
+      <path class="edge" d="M92 352V387"/><text class="label" x="92" y="374">评测通过</text>
+      <rect x="12" y="388" width="160" height="34"/><text x="92" y="410">P4　生成报告</text>
+      <path class="edge" d="M92 422V453"/><text class="label" x="92" y="442">成功或失败</text>
+      <rect x="12" y="454" width="160" height="34"/><text x="92" y="476">complete</text>
+    </g>
+    <rect x="236" y="106" width="112" height="34"/><text x="292" y="128">blocked</text>
+    <path class="branch" d="M172 59H292V105"/><text class="label" x="220" y="63">失败</text>
+    <path class="branch" d="M172 187H292V141"/><text class="label" x="220" y="191">失败</text>
+    <rect x="236" y="234" width="112" height="34"/><text x="292" y="256">failed</text>
+    <path class="branch" d="M172 251H235"/><text class="label" x="203" y="255">失败</text>
+    <path class="branch" d="M172 311H292V269"/><text class="label" x="256" y="315">无修复角色、停滞或耗尽</text>
+    <path class="branch" d="M172 342H332V369H153V353"/><text class="label" x="243" y="373">未通过且可继续</text>
+    <rect x="218" y="388" width="130" height="34"/><text x="283" y="410">任一运行中阶段</text>
+    <path class="branch" d="M283 422V453"/><text class="label" x="283" y="442">取消并清理</text>
+    <rect x="218" y="454" width="130" height="34"/><text x="283" y="476">cancelled</text>
+  </g>
+</svg>

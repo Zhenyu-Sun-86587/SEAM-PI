@@ -4,8 +4,7 @@ on:
   pull_request:
   push:
     branches:
-      - v1.2.1-dev
-      - v1.3.1
+      - seam-pi
 
 permissions:
   contents: read
@@ -31,9 +30,21 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install base package and test tooling
-        run: python -m pip install '.[dev]'
-      - name: Base import smoke
-        run: python -c "from core.run_outcome import RunOutcome; from core.compat import SLOTS_KWARG"
-      - name: Run hardware-free suite
-        run: python -m pytest tests -q -m 'not opencode and not docker and not slow'
+      - name: Install operator test dependencies
+        run: |
+          python -m pip install '.[dev]'
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Run operator tests
+        run: python -m pytest tests -q
+      - uses: actions/setup-node@v4
+        if: matrix.python-version == '3.12'
+        with:
+          node-version: '24'
+      - name: Check Pi workflow references and compiled transitions
+        if: matrix.python-version == '3.12'
+        working-directory: plugins/pi-seam
+        run: |
+          npm ci --ignore-scripts
+          npm run audit
+          npm run build
+          SEAM_TEST_PYTHON="$(command -v python)" node --import tsx --test tests/{bridge,engine,expressions,native-workflow,workflow-package}.test.ts

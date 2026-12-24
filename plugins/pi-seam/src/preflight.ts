@@ -9,6 +9,18 @@ export function checkOperatorWorkflow(workflow: Workflow, options: { containerBa
   const phases = [...workflow.phases, ...Object.values(workflow.sub_workflows ?? {}).flatMap(loop => [...loop.phases, ...Object.values(loop.blocks ?? {}).flatMap(block => block.phases ?? [])])]
   if (new Set(phases.map(phase => phase.id)).size !== phases.length) throw new Error('SEAM workflow requires globally unique phase ids')
   if (options.containerBackend && phases.some(phase => phase.type === 'builtin')) throw new Error('Container workflows with builtin phases remain blocked until builtin operations use the shared execution backend')
+  for (const loop of Object.values(workflow.sub_workflows ?? {})) {
+    const outputs = new Set<string>()
+    for (const phase of loop.phases) {
+      const producer = phase.params?.producer
+      if ((phase.operation ?? phase.params?.operation) === 'operator_artifact_pack' && producer !== undefined &&
+          (typeof producer !== 'string' || !outputs.has(producer))) {
+        throw new Error(`${phase.id}: unknown or out-of-order producer ${producer}`)
+      }
+      outputs.add(phase.id)
+      if (phase.output_as) outputs.add(phase.output_as)
+    }
+  }
   for (const phase of phases) {
     for (const schema of [phase.input_schema, phase.output_schema]) if (schema !== undefined) compileContract(schema)
     if (['loop', 'dispatch'].includes(phase.type ?? '') && (phase.input_schema !== undefined || phase.output_schema !== undefined)) throw new Error(`Contracts on control phases are not supported: ${phase.id}`)

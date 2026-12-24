@@ -59,21 +59,38 @@ async function compare(context: { after(callback: () => Promise<void>): void }, 
   return { before, after, native, root }
 }
 
-test('real KernelBench YAML executes two repair rounds in a Node worker with legacy-equivalent state', async context => {
+test('KernelBench resolves inputs across both repair paths and completes even if reporting fails', async context => {
   const workflow = parse(await readFile(new URL('../../../src/workflows/npu_kernelbench_custom_op.yaml', import.meta.url), 'utf8')) as Workflow
-  await compare(context, workflow, async execution => {
+  const unresolved: string[] = []
+  const { native, after } = await compare(context, workflow, async execution => {
+    const { phase, scope, input } = execution
+    for (const [key, value] of Object.entries({ ...scope.loop_vars, ...input })) {
+      if (value == null) unresolved.push(`${phase.id}.${key}`)
+    }
+    const iteration = scope.loop_state.iteration
+    if (phase.id === 'phase_4_operator_report') return { status: 'failure', output: {} }
     switch (execution.phase.operation) {
       case 'operator_task_validate': return success({ operator_task_dir: '/task', operator_name: 'fixture', level: 'level4', solution_type: 'ascendc', definition_path: '/task/definition.json', workload_path: '/task/workload.jsonl' })
-      case 'operator_runtime_detect': return success({ runtime_status: 'ready' })
+      case 'operator_runtime_detect': return { status: 'failure', output: { runtime_status: 'blocked' } }
       case 'operator_runtime_configure': return success({ environment_file: '/runtime.env', configured: true })
       case 'operator_artifact_initialize': return success({ initialized: true, errors: [] })
       case 'operator_artifact_pack': return success({ packed: true })
       case 'operator_artifact_validate': return success({ rebuild_required: execution.scope.loop_state.iteration === 1, candidate_evaluable: true, solution_ready: true })
-      case 'operator_kernelbench_eval': return success({ operation: 'operator_kernelbench_eval', operator_passed: execution.scope.loop_state.iteration === 2, evaluation_status: 'completed', failure_category: execution.scope.loop_state.iteration === 1 ? 'compile_failed' : '' })
-      case 'operator_evaluation_classify': return success({ repair_role: 'operator_fixer' })
-      default: return success({ repair_role: 'operator_fixer' })
+      case 'operator_kernelbench_eval': return success({ operation: phase.operation, operator_passed: iteration === 3, evaluation_status: 'completed', diagnostic_artifacts_path: '/out/diagnostics.json' })
+      default: return success({ repair_role: iteration === 1 ? 'operator_environment_fixer' : 'operator_fixer' })
     }
-  }, { OPERATOR_TASK_DIR: '/task', KERNELBENCH_ROOT: '/kernelbench' })
+  }, {
+    OPERATOR_TASK_DIR: '/task', KERNELBENCH_ROOT: '/kernelbench', OPERATOR_OUTPUT_DIR: '/out',
+    OPERATOR_SOLUTION_PATH: '/task/solution.json', OPERATOR_CONSTRAINTS: 'policy',
+    TARGET_SOC: 'Ascend910B3', OPERATOR_LEVEL: 'level4', SOLUTION_TYPE: 'ascendc',
+  })
+  assert.deepEqual(unresolved, [])
+  assert.deepEqual(native.calls.filter(id => /^(prepare_|fix_|pack_repaired|evaluate_)/.test(id)), [
+    'prepare_operator', 'evaluate_operator', 'fix_operator_environment',
+    'evaluate_operator', 'fix_operator', 'pack_repaired_operator', 'evaluate_operator',
+  ])
+  assert.equal(native.calls.at(-1), 'phase_4_operator_report')
+  assert.equal(after.status, 'complete')
 })
 
 test('native worker stops on structured stagnation and preserves the same loop history', async context => {

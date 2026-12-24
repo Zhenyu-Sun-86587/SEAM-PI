@@ -1,6 +1,6 @@
 # SEAM 算子运行说明
 
-`run_operator.sh` 直接加载 `npu_kernelbench_custom_op.yaml`。SEAM 主持任务，Pi 只运行需要模型的阶段。模型无需决定何时启动、轮询或停止工作流。项目级 `run_seam.sh` 的入口保持不变。
+`run_operator.sh` 直接加载 `npu_kernelbench_custom_op.yaml`。SEAM 调度生成、评测和修复阶段，Pi 只运行需要模型的阶段。
 
 ## 安装与运行
 
@@ -10,7 +10,7 @@
 npm --prefix plugins/pi-seam ci --ignore-scripts
 npm --prefix plugins/pi-seam run build
 bash src/scripts/run_operator.sh /path/to/level1/GELU /path/to/npu-kernelbench \
-  --target-soc Ascend910B3 --python "$PWD/.venv/bin/python" \
+  --target-soc Ascend910B3 --python "$(command -v python)" \
   --operator-output-dir "$PWD/operator_runs/gelu-001" --run-id gelu-001 \
   --provider local-qwen --model qwen3.8-27b \
   --base-url http://127.0.0.1:8002/v1 --api-key-env LOCAL_QWEN_KEY
@@ -31,7 +31,7 @@ bash src/scripts/run_operator.sh /path/to/level1/GELU /path/to/npu-kernelbench \
 
 ```bash
 npm --prefix plugins/pi-seam run typecheck
-SEAM_TEST_PYTHON="$PWD/.venv/bin/python" npm --prefix plugins/pi-seam test
+SEAM_TEST_PYTHON="$(command -v python)" npm --prefix plugins/pi-seam test
 npm --prefix plugins/pi-seam run audit -- ../../src/workflows/npu_kernelbench_custom_op.yaml
 npm --prefix plugins/pi-seam run compile:workflow -- \
   "$PWD/src/workflows/npu_kernelbench_custom_op.yaml" "$HOME/.local/state/seam-pi/packages" "$PWD"

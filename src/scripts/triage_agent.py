@@ -151,8 +151,6 @@ def collect_evidence(task: Path, device: int | None = None, probe: bool = False)
         raw = log_path.read_text(encoding="utf-8", errors="replace")
         log_tail = raw[-8192:].lower()
     agent_last_path = task.parent / "agent-last.log"
-    if not agent_last_path.is_file() and "agent_api_error" not in run:
-        agent_last_path = task.parent / "dsh-last.log"  # Historical workspace.
     agent_tail = ""
     if agent_last_path.is_file():
         agent_tail = agent_last_path.read_text(encoding="utf-8", errors="replace")[-8192:].lower()
@@ -165,7 +163,7 @@ def collect_evidence(task: Path, device: int | None = None, probe: bool = False)
 
     return {
         "agent_exit": run.get("agent_exit"),
-        "agent_api_error": bool(run.get("agent_api_error", run.get("dsh_api_error"))),
+        "agent_api_error": bool(run.get("agent_api_error")),
         "duration_s": run.get("agent_duration_s"),
         "build_gate": run.get("build_gate"),
         "full_exit": run.get("full_exit"),
@@ -222,7 +220,7 @@ def deterministic_triage(ev: dict) -> dict:
         }
 
     log_tail = str(ev.get("_log_tail") or "")
-    agent_tail = str(ev.get("_agent_tail", ev.get("_dsh_tail")) or "")
+    agent_tail = str(ev.get("_agent_tail") or "")
     agent_exit = ev.get("agent_exit")
     statuses = ev.get("statuses") or {}
     card_healthy = (ev.get("card_probe") or {}).get("healthy")
@@ -259,7 +257,7 @@ def deterministic_triage(ev: dict) -> dict:
         }
 
     api_source = agent_tail or log_tail
-    api_hit = bool(ev.get("agent_api_error", ev.get("dsh_api_error"))) or (
+    api_hit = bool(ev.get("agent_api_error")) or (
         agent_exit not in (0, 124, None)
         and any(marker in api_source for marker in API_MARKERS)
     )

@@ -4,17 +4,8 @@ import os
 import stat
 from collections.abc import Callable
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, NamedTuple
 from uuid import uuid4
-
-from core.continuation_lock_identity import (
-    LockIdentity,
-    OwnedFileChangedError,
-    lock_identity,
-    lock_identity_is_linked,
-    read_lock_path_snapshot,
-    release_owned_file,
-)
 
 atomic_replace = os.replace
 directory_fsync = os.fsync
@@ -36,11 +27,46 @@ def _fsync_parent(path: Path) -> None:
         os.close(descriptor)
 
 
-def _remove_owned(path: Path, expected: LockIdentity) -> None:
+class LockIdentity(NamedTuple):
+    device: int
+    inode: int
+    mode: int
+    attributes: int
+
+
+class OwnedFileChangedError(OSError):
+    pass
+
+
+def lock_identity(metadata: os.stat_result) -> LockIdentity:
+    return LockIdentity(
+        metadata.st_dev,
+        metadata.st_ino,
+        metadata.st_mode,
+        int(getattr(metadata, "st_file_attributes", 0)),
+    )
+
+
+def lock_identity_is_linked(identity: LockIdentity) -> bool:
+    return stat.S_ISLNK(identity.mode) or bool(identity.attributes & 0x400)
+
+
+def _remove_owned(path: Path, expected: LockIdentity, content: bytes | None = None) -> None:
+    _require_owned(path, expected, content)
+    # Check again after the rename so a concurrent replacement is never unlinked.
+    quarantine = path.with_name(f".release.{uuid4().hex}")
+    os.replace(path, quarantine)
     try:
-        release_owned_file(path, expected)
-    except FileNotFoundError:
-        return
+        _require_owned(quarantine, expected, content)
+    except OSError:
+        if stat.S_ISDIR(quarantine.lstat().st_mode):
+            os.rename(quarantine, path)
+        else:
+            os.link(quarantine, path, follow_symlinks=False)
+            quarantine.unlink()
+        _fsync_parent(path)
+        raise
+    quarantine.unlink()
 
 
 def _remove_owned_best_effort(path: Path, expected: LockIdentity) -> None:
@@ -65,10 +91,20 @@ def _write_private(path: Path, content: bytes) -> LockIdentity:
     return identity
 
 
-def _require_owned(path: Path, expected: LockIdentity, content: bytes) -> None:
-    snapshot = read_lock_path_snapshot(path, len(content) + 1)
-    if not snapshot.matches(expected, content):
-        raise OwnedFileChangedError("atomic temporary changed before publication")
+def _require_owned(path: Path, expected: LockIdentity, content: bytes | None) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags)
+    try:
+        identity = lock_identity(os.fstat(descriptor))
+        if (
+            identity != expected
+            or lock_identity_is_linked(identity)
+            or not stat.S_ISREG(identity.mode)
+            or (content is not None and os.read(descriptor, len(content) + 1) != content)
+        ):
+            raise OwnedFileChangedError("atomic temporary changed before publication")
+    finally:
+        os.close(descriptor)
 
 
 def _path_is_owned(
@@ -77,10 +113,10 @@ def _path_is_owned(
     content: bytes,
 ) -> bool:
     try:
-        snapshot = read_lock_path_snapshot(path, len(content) + 1)
+        _require_owned(path, expected, content)
     except OSError:
         return False
-    return snapshot.matches(expected, content)
+    return True
 
 
 def _restore_previous(
@@ -95,7 +131,8 @@ def _restore_previous(
     published_is_owned = _path_is_owned(path, published_identity, content)
     if published_is_owned:
         try:
-            release_owned_file(path, published_identity, content)
+            _remove_owned(path, published_identity, content)
+            _fsync_parent(path)
         except OSError:
             return False
     elif publication_authenticated:

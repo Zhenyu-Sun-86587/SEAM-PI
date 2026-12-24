@@ -1,19 +1,5 @@
-# Requested root exclusions for the public SEAM repo
-/_migration_manifest/
-/plan.md
-/.opencode/
-/cuda_projects/
-/original_projects/
-/output_projects/
-
 # Local/generated artifacts
-/.sm-artifacts/
-**/.sm-artifacts/
-/e2e-reports/
-/.memory/memory/staging/
-/.omo/
-/.sisyphus/
-/fusion_result.json
+/operator_runs/
 logs/
 *.log
 
@@ -28,10 +14,8 @@ __pycache__/
 venv/
 env/
 
-# Node/OpenCode local installs
+# Node dependencies
 node_modules/
-plugins/sm-orchestrator/node_modules/
-plugins/sm-orchestrator/dist/
 
 # Build/native artifacts
 build/

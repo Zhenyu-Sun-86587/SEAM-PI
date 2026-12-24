@@ -7,7 +7,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
-from .types import RuntimeSkillsConfig
+
+@dataclass
+class RuntimeSkillsConfig:
+    """Explicit runtime skill configuration declared in workflow YAML."""
+
+    include: list[str] = field(default_factory=list)
+    exclude: list[str] = field(default_factory=list)
+    merge: str = "append"
+    missing: str = "warn"
+    inject_full: bool = False
+    exclude_dynamic_duplicates: bool = True
 
 
 @dataclass

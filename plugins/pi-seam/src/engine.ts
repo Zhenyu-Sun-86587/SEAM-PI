@@ -33,15 +33,13 @@ export function checkWorkflow(workflow: Workflow, handlers: Record<string, Handl
   const checkFields = (value: object, allowed: string[], location: string): void => {
     for (const field of Object.keys(value)) if (!allowed.includes(field)) throw new Error(`Not migrated or unknown field: ${location}.${field}`)
   }
-  checkFields(workflow, ['name', 'version', 'description', 'target_platform', 'globals', 'agents', 'terminals', 'phases', 'sub_workflows', 'hooks', 'execution_backend', 'rule_migration', 'experience'], 'workflow')
-  if (workflow.experience && ((workflow.experience as Data).enabled !== false || (workflow.experience as Data).phase7_enabled === true)) throw new Error('Not migrated: workflow.experience')
+  checkFields(workflow, ['name', 'version', 'description', 'target_platform', 'globals', 'agents', 'terminals', 'phases', 'sub_workflows', 'hooks', 'execution_backend'], 'workflow')
   for (const [name, agent] of Object.entries(workflow.agents ?? {})) {
     checkFields(agent, ['role', 'lifecycle', 'runtime_skills'], `agents.${name}`)
     if (agent.lifecycle && !['persistent', 'ephemeral'].includes(agent.lifecycle)) throw new Error(`Unsupported agent lifecycle: ${name}`)
   }
   const backend = workflow.execution_backend as Data | undefined
   if (backend && Object.keys(backend).length && backend.mode !== 'local' && !(backend.mode === 'container' && options.containerBackend)) throw new Error(`Not migrated: workflow.execution_backend.mode=${String(backend.mode ?? 'local')}`)
-  if (workflow.rule_migration && Object.keys(workflow.rule_migration as object).length) throw new Error('Not migrated: workflow.rule_migration')
   const allowedHookPoints = new Set(['workflow_start', 'workflow_end'])
   for (const [point, hooks] of Object.entries(workflow.hooks ?? {})) {
     if (!allowedHookPoints.has(point) || !Array.isArray(hooks)) throw new Error(`Unsupported workflow hook point: ${point}`)
@@ -61,7 +59,6 @@ export function checkWorkflow(workflow: Workflow, handlers: Record<string, Handl
       checkFields(phase, ['id', 'name', 'type', 'agent', 'operation', 'handler', 'prompt_template', 'validator', 'timeout', 'condition', 'input_mapping', 'input_schema', 'params', 'output_as', 'sub_workflow', 'on_failure', 'transitions', 'runtime_skills', 'route_field', 'routes', 'output_schema', 'command', 'cwd', 'env', 'capture'], `phases.${phase.id}`)
       const type = phase.type ?? 'llm'
       if (!['llm', 'loop', 'dispatch'].includes(type) && !handlers[type]) throw new Error(`No handler for phase type ${type}`)
-      if (phase.hooks || phase.retrieve_experience || phase.validate_only) throw new Error(`Not migrated: phase extensions in ${phase.id}`)
       if (type === 'llm' && (!phase.agent || !workflow.agents?.[phase.agent])) throw new Error(`Unknown agent in ${phase.id}`)
       if (type === 'loop' && !workflow.sub_workflows?.[phase.sub_workflow ?? String(phase.params?.sub_workflow ?? '')]) throw new Error(`Unknown sub-workflow in ${phase.id}`)
       if (phase.timeout !== undefined && (!Number.isFinite(phase.timeout) || phase.timeout <= 0)) throw new Error(`Invalid timeout in ${phase.id}`)

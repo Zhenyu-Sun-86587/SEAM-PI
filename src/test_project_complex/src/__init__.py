@@ -1,1 +1,0 @@
-"""Complex smoke test package."""

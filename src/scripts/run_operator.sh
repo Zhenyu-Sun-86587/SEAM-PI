@@ -57,7 +57,6 @@ while (( $# )); do
     --phase-timeout) PHASE_TIMEOUT="$2" ;;
     --device) DEVICE="$2" ;;
     --max-iter) [[ $2 =~ ^[1-9][0-9]*$ ]] || fail 'Invalid --max-iter' ;;
-    --profile|--server-url|--agent|--message-timeout|--tool-barrier-timeout) echo "note: Pi ignores legacy option $1" >&2 ;;
     *) fail "Unknown option: $1" ;;
   esac
   shift 2

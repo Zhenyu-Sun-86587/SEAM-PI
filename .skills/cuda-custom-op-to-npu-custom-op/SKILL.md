@@ -54,7 +54,7 @@ Read scope:
   (`definition.json.reference` is the operator spec, provided by design).
 - AVOID (cheating / noise): previously solved AscendC solutions under
   `output_projects/**` or `operator_runs/**`, vendor `opp/**` and `tikcfw`
-  implementations, and `/home/yiding/opencode_home/**`. Do not copy a finished
+  implementations, and other agents' workspaces. Do not copy a finished
   solution; derive from the reference and AscendC public API only.
 
 ## Common Errors (verified on 910B3, CANN 8.3.RC1)

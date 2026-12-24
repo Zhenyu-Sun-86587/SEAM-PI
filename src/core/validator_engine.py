@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import List, Protocol, Tuple, TypedDict, Union, cast
-
-from core.compat import TypeAlias
+from typing import List, Protocol, Tuple, TypeAlias, TypedDict, Union, cast
 
 
 @dataclass

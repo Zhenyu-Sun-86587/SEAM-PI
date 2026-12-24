@@ -1,6 +1,27 @@
 # SEAM 算子工作流：YAML 构建与 Pi 执行
 
-SEAM 控制阶段顺序、分支、循环、校验和任务生命周期。Pi 管理模型调用、工具与角色会话。`run_operator.sh` 直接启动 `SeamController`，不需要外层模型解释流程。KernelBench YAML 及 Python 领域实现保持不变。
+SEAM 控制阶段转移，Pi 管理模型、工具和角色会话，Python 负责算子打包、校验和评测。工作流入口和独立单会话入口共用 [Pi SDK](../plugins/pi-seam/package.json)，均不依赖仓库外的 Pi 源码。
+
+![Pi 算子依赖和 KernelBench 阶段转移](pi-operator-flow.svg)
+
+## 哪些引用必须一起改
+
+[算子工作流](../src/workflows/npu_kernelbench_custom_op.yaml) 是阶段和分支的来源。改名、移动或删除资源时，按下表核对消费方，重新构建并运行[无硬件检查](../README.md#不使用-npu-的开发检查)。
+
+| 修改对象 | 同步核对 |
+| --- | --- |
+| 入口参数、角色名 | [operator.ts](../plugins/pi-seam/src/operator.ts) 提供 `context` 和角色工具策略；YAML 的 `agents`、`agent`、`input_mapping` 必须对应。独立单会话走 [agent.ts](../plugins/pi-seam/src/agent.ts)。 |
+| 顶层阶段 ID | 除 `transitions` 外，检查 `state.<id>` 及 [Python 桥接](../plugins/pi-seam/python/bridge.py) 直接读取的 P0 任务信息、P1 探测报告。P3 的 `input_mapping` 决定子流程可用的 `loop_vars`。 |
+| 循环阶段 ID、`output_as` | [编译器](../plugins/pi-seam/src/workflow-compiler.ts) 和 [运行库](../plugins/pi-seam/src/compiled-runtime.ts) 将输出写入 `loop_state`。检查 `condition`、`stop_conditions`、`params.producer` 和桥接代码中的 `operator_artifact_pack`、`operator_artifact_state`、`evaluate_operator`、`error_analysis`。 |
+| 内置操作、校验器 | [桥接注册表](../plugins/pi-seam/src/bridge.ts) 要与 Python 分派和 [validate_*.py](../src/validators/) 一致。模型阶段还要核对 [prompt_template](../src/prompts/) 和 [runtime_skills.include](../.skills/)。 |
+
+`npm --prefix plugins/pi-seam run audit` 检查阶段目标、角色、内置操作、校验器和循环打包来源。它不运行 Python。[桥接测试](../plugins/pi-seam/tests/bridge.test.ts) 实际加载模板、技能和校验器；[工作线程测试](../plugins/pi-seam/tests/native-workflow.test.ts) 用模拟结果走完环境修复和代码修复两条路径，检查输入映射是否解析出空值。
+
+## P3 如何结束
+
+每轮先打包和检查已有候选。需要重建时，`prepare_operator` 生成源码，打包后再检查。评测未通过时，`error_analyzer` 决定修复环境还是代码。只有代码修复分支才会执行 `pack_repaired_operator`。打包时，桥接层要求指定的生成或修复阶段已成功。
+
+`operator_passed` 为真时才进入 P4。若 `repair_role` 为 `none`、失败证据连续 3 轮相同或 5 轮用尽，任务状态为 `failed`。其中停滞返回 `stagnation`，YAML 没有为它单配转移，编译器按失败处理。P4 生成报告失败仍然进入 `complete`，因此要分开核对评测结果和报告状态。
 
 ## 构建与运行
 
@@ -46,4 +67,4 @@ SEAM 控制阶段顺序、分支、循环、校验和任务生命周期。Pi 管
 
 测试使用真实 Node worker 和 Pi SDK，以模拟模型和本地流式接口覆盖角色隔离、工具调用、JSONL 恢复与取消。差分测试比较生成代码与原执行器的阶段顺序、循环、停滞、终态与状态。另测工作流包复用、内容损坏、依赖漂移、输入输出契约和 Python builtin。
 
-命令与部署配置见 [Pi 算子运行说明](../plugins/pi-seam/README.md)。项目级 orchestration/review、blocks、控制阶段 schema、自动选择执行后端和容器 builtin 仍不支持。上述测试不覆盖真实模型、设备编译、正确性和性能验收。
+命令与部署配置见 [Pi 算子运行说明](../plugins/pi-seam/README.md)。上述测试不覆盖真实模型、设备编译、正确性和性能验收。

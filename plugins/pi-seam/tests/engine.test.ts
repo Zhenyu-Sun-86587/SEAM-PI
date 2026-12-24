@@ -22,11 +22,19 @@ async function fixture(context: { after(fn: () => Promise<void>): void }, workfl
 
 const success = (output = {}): Result => ({ status: 'success', output })
 
-test('real operator YAML passes preflight; unmigrated policies fail before execution', async () => {
+test('real operator YAML passes preflight; unsupported validators and policies fail before execution', async () => {
   const workflow = parse(await readFile(new URL('../../../src/workflows/npu_kernelbench_custom_op.yaml', import.meta.url), 'utf8')) as Workflow
-  assert.doesNotThrow(() => checkWorkflow(workflow, { builtin: async () => success() }))
-  const project = parse(await readFile(new URL('../../../src/workflows/npu_ascend_custom_op.yaml', import.meta.url), 'utf8')) as Workflow
-  assert.throws(() => checkWorkflow(project, {}), /Not migrated/)
+  assert.doesNotThrow(() => checkOperatorWorkflow(workflow))
+  const invalid = structuredClone(workflow)
+  invalid.phases[0]!.validator = 'unknown'
+  assert.throws(() => checkOperatorWorkflow(invalid), /Validator not migrated/)
+  const pack = workflow.sub_workflows!.operator_repair_loop!.phases.find(phase => phase.id === 'pack_prepared_operator')!
+  for (const producer of ['missing', 'fix_operator']) {
+    pack.params!.producer = producer
+    assert.throws(() => checkOperatorWorkflow(workflow), /pack_prepared_operator: unknown or out-of-order producer/)
+  }
+  pack.params!.producer = 'operator_preparation'
+  assert.doesNotThrow(() => checkOperatorWorkflow(workflow))
   assert.throws(() => checkWorkflow({ ...workflow, invented_policy: {} }, {}), /unknown field/)
   assert.throws(() => checkWorkflow({ ...workflow, sub_workflows: { nested: { max_iterations: 1, phases: [], blocks: { ignored: { phases: [] } } } } }, { builtin: async () => success() }), /Unknown sub-workflow|blocks/)
 })

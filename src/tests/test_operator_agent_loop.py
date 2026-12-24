@@ -347,7 +347,7 @@ def test_triage_agent_done_on_pass_and_timeout_branches(tmp_path: Path):
     assert t4["decision"] == "stop"
 
 
-def test_diagnose_agent_cli_legacy_disable_flag_and_readonly_guard(tmp_path: Path):
+def test_diagnose_agent_cli_no_agent_and_readonly_guard(tmp_path: Path):
     out = tmp_path / "run_diag"
     ws = out / "workspace"
     _make_sample_task(ws)
@@ -359,7 +359,7 @@ def test_diagnose_agent_cli_legacy_disable_flag_and_readonly_guard(tmp_path: Pat
     (out / "run.json").write_text(json.dumps({"task": "SampleOp", "agent_exit": 0, "build_gate": 1, "full_exit": 4}))
 
     proc = subprocess.run(
-        [sys.executable, str(SCRIPTS_DIR / "diagnose_agent.py"), "--task", str(ws), "--no-dsh", "--no-notes"],
+        [sys.executable, str(SCRIPTS_DIR / "diagnose_agent.py"), "--task", str(ws), "--no-agent", "--no-notes"],
         capture_output=True, text=True, check=True,
     )
     diag = json.loads((ws / "analysis" / "diagnosis.json").read_text(encoding="utf-8"))
@@ -401,7 +401,7 @@ def test_operator_pi_modes_readonly_reports_and_triage_guard(tmp_path: Path):
     subprocess.run([
         "bash", str(SCRIPTS_DIR / "run_operator_agent.sh"), str(task), str(tmp_path),
         "--target-soc", "Ascend910B3", "--device", "auto", "--operator-output-dir", str(out),
-        "--profile", "legacy", "--provider", "test-provider", "--model", "test-model",
+        "--provider", "test-provider", "--model", "test-model",
         "--base-url", "https://example.invalid/v1", "--api-key-env", "TEST_KEY",
         "--bash-timeout-ms", "60000", "--bash-max-timeout-ms", "30000",
         "--skip-ref-audit", "--task-budget", "240", "--repair-rounds", "0",
@@ -432,23 +432,23 @@ def test_pi_failure_uses_deterministic_reports_not_stderr_or_stale_files(tmp_pat
         print('{"decision":"resume"}', file=sys.stderr)
     ''')
     for mode, flag in [("diagnose", "--no-notes"), ("triage", "--use-agent")]:
-        subprocess.run([sys.executable, str(SCRIPTS_DIR / f"{mode}_agent.py"), "--task", str(ws),
-                        "--profile", "legacy", flag], env=env, check=True)
+        subprocess.run([sys.executable, str(SCRIPTS_DIR / f"{mode}_agent.py"), "--task", str(ws), flag],
+                       env=env, check=True)
     assert len((tmp_path / "pi-calls.log").read_text().splitlines()) == 2
     assert not json.loads((ws / "analysis/diagnosis.json").read_text())["agent_used"]
     triage = json.loads((ws / "triage.json").read_text())
     assert not triage["agent_used"] and triage["decision"] == triage["baseline_decision"] == "stop"
 
 
-def test_triage_reads_legacy_api_evidence_but_prefers_current_attempt(tmp_path: Path):
+def test_triage_prefers_current_attempt_over_cumulative_log(tmp_path: Path):
     ta = _load_script("triage_agent")
     ws = tmp_path / "workspace"
     ws.mkdir()
     run = tmp_path / "run.json"
-    run.write_text(json.dumps({"agent_exit": 1, "dsh_api_error": True}))
+    run.write_text(json.dumps({"agent_exit": 1, "agent_api_error": True}))
     assert ta.deterministic_triage(ta.collect_evidence(ws))["decision"] == "retry_api"
     run.write_text(json.dumps({"agent_exit": 1}))
-    (tmp_path / "dsh-last.log").write_text("Connection error")
+    (tmp_path / "agent.log").write_text("Connection error")
     assert ta.deterministic_triage(ta.collect_evidence(ws))["decision"] == "retry_api"
     run.write_text(json.dumps({"agent_exit": 1, "agent_api_error": False}))
     (tmp_path / "agent-last.log").write_text("local failure")
@@ -2252,11 +2252,11 @@ def test_pipeline_audit_sigpipe_transport_stale_feedback_and_triage_guards(tmp_p
     ev_124 = {
         "operator_passed": False,
         "agent_exit": 124,
-        "dsh_api_error": False,
+        "agent_api_error": False,
         "solution": False,
         "notes_bytes": 0,
-        "_log_tail": "transport retry 1/5: previous dsh exited rc=1",
-        "_dsh_tail": "",
+        "_log_tail": "transport retry 1/5: previous Pi exited rc=1",
+        "_agent_tail": "",
     }
     assert ta.deterministic_triage(ev_124)["decision"] == "stop"
 
@@ -2264,7 +2264,7 @@ def test_pipeline_audit_sigpipe_transport_stale_feedback_and_triage_guards(tmp_p
     ev_partial_api = {
         "operator_passed": False,
         "agent_exit": 1,
-        "dsh_api_error": True,
+        "agent_api_error": True,
         "solution": True,
         "full_passed": 40,
         "full_total": 50,
@@ -3181,7 +3181,6 @@ def test_fast_probe_runtime_aliasing_detection_and_explain_surface(tmp_path: Pat
     assert "aliasing_false_pass" in (ws_al / "analysis" / "failure-card.md").read_text(encoding="utf-8")
     na_al = rf.format_next_action_prompt(ws_al, REPO_ROOT, device="0")
     assert "FALSE-PASS ALIASING WARNING" in na_al
-
 
 
 

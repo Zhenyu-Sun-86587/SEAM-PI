@@ -1,2 +1,0 @@
-class RequestedContainerCleanupError(RuntimeError):
-    pass

@@ -8,21 +8,12 @@ import re
 import urllib.request
 from pathlib import Path
 
-CONFIG = Path("/home/yiding/seam/.opencode/opencode.jsonc")
-
 
 def load_provider() -> tuple[str, str, str]:
     base = os.environ.get("SEAM_ANALYST_BASE") or os.environ.get("SEAM_BASE_URL", "https://apicz.boyuerichdata.com/v1")
     model = os.environ.get("SEAM_ANALYST_MODEL") or os.environ.get("SEAM_MODEL", "deepseek-v4-flash-0731")
     api_key_env = os.environ.get("SEAM_API_KEY_ENV", "CHUANGZHI_KEY")
-    key = os.environ.get("SEAM_ANALYST_KEY", "") or os.environ.get(api_key_env, "") or os.environ.get("CHUANGZHI_KEY", "")
-    if not key and CONFIG.is_file():
-        text = CONFIG.read_text()
-        index = text.find('"chuangzhi"')
-        if index >= 0:
-            match = re.search(r'"apiKey"\s*:\s*"([^"]+)"', text[index:])
-            if match:
-                key = match.group(1)
+    key = os.environ.get("SEAM_ANALYST_KEY", "") or os.environ.get(api_key_env, "")
     return base, model, key
 
 
