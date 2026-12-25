@@ -76,7 +76,13 @@ bash src/workflow/run_operator.sh /path/to/level1/GELU /path/to/npu-kernelbench 
 
 自动检查、主开发的 `replay` 和两种角色的 `compare_runs` 都能触发暂停。同版本同一 UUID 出现通过与失败两种结果时，宿主立即禁止正式编辑、回滚和发布，同一轮里的下一次写入也会被拒绝。全测 trace 缺 `provenance` 时保留原件与缺失标记，另补同库、同卡、同输入的异步批次和阻塞单例。若有效基线一致，只解除对应 UUID 的暂停。若仍有冲突，`pause.evidence[0]` 指向实测失败项，包括整批通过而单跑失败的情况。多个冲突按顺序处理，`pause` 记录当前项，`pending_conflicts` 记录其余项。所有冲突解决后才恢复写权限。
 
-主开发可读证据、重放、运行 `compare_runs` 或发出 `consult`。先知按委托获得独立会话。新委托只能读取题卡、当前快照、获准的本版原始观测和本次委托生成的资料。上一张委托的问答、预测及会话交接内容不会随证据 ID 传递。编辑后尚未冻结新版本时，旧评测也不能给新委托作证。先知可以零实验返回建议。改变阻塞、顺序或输入副本时，每次在新进程与隔离副本中执行，记录预测、反证条件和实测结果。同组对照持有同一张卡的租约。先知给出 `answered`、`narrowed` 或 `unresolved`，附证据 ID、适用范围和下一项检查。
+规划和开发阶段都可用 `consult` 提交问题和判定条件。例如，规划时询问某条 CANN 接口能否支持选定精度，开发时询问如何区分行偏移与舍入误差。每张委托启动独立会话。先知可以不做实验，直接给出 `answered`、`narrowed` 或 `unresolved`，附证据 ID、适用范围和下一项检查。建议回到发起阶段的 `consultation`，由主开发决定方案和修改。若待补可比基线，宿主先补测。
+
+先知收到触发原因、现有算法和分块方案、精度、分支、暂停状态、源码清单、本版观察及最近四次先前失败的摘要和改动节选。它可用 `read` 看题面和草稿，`lookup` 查 CANN，`evidence` 读题卡、检索和环境资料、当前快照、获准的原始观测及本次调查结果。旧版失败只作线索。编辑后未重新冻结时，不能用旧评测给草稿作证。上一张委托的问答、预测及会话交接内容不会随证据 ID 传递。
+
+有诊断构建时，先知可用 `oracle_probe` 按指定 UUID 顺序缩短失败序列，保留原始用例索引。只跑一个用例时还可指定 `markers`，例如 `[{"input":"x","axis":0,"value":1}]` 把浮点输入 x 的各行依次填成 1、2、3 等，省略 `axis` 则填常量。参考和候选各用一份标记后的输入。结果只用于诊断，不能触发或解除暂停，也不计入交付。`decisions.jsonl` 中的 `prediction` 和 `oracle_probe` 事件用同一 ID 关联预测、反证条件和实测记录。
+
+主开发可以 `replay` 单例。两个角色都可用 `compare_runs` 做单因素对照，每次在新进程和独立目录中执行，同组对照持有同一张卡的租约。
 
 | `compare_runs.factor` | 每组对照改变的条件 |
 | --- | --- |
@@ -86,7 +92,13 @@ bash src/workflow/run_operator.sh /path/to/level1/GELU /path/to/npu-kernelbench 
 
 一条成功单测或口头推测都无法解锁。主开发用 `resume` 指明暂停候选的完整哈希、对照 ID、修复方向、具体方案及异步回归 UUID。宿主检查可比性、稳定的成对复现及修复方向。对照按执行顺序保存，`failed_evidence` 指向稳定复现失败的那一组。修复后先在新库重放故障条件，再按常规选例快测。阻塞单例失败时同时重跑阻塞和异步单例。独立副本失败时使用独立副本回归并保留最终独立复核。顺序故障保留失败批次的完整顺序和每个用例的种子、输入来源及内容指纹。即使启用 `--device auto`，对照及回归也要租用原故障卡。无法复现这些条件时，任务进入 `blocked`。
 
-单纯分数不涨不会触发写锁。相同首错或回归交替时，宿主会检查源码是否有实质改动、故障阶段是否推进，以及补测有没有给出新信息。需要调查时才委托先知，缺少新手段时不重复同一委托。
+单纯分数不涨不会触发写锁。`decisions.jsonl` 的 `oracle_trigger` 区分主动咨询 `consult` 和下列自动委托：
+
+| 触发原因 | 何时介入 |
+| --- | --- |
+| `repeated_failure`、`alternating_failures` | 源码实质改动后，故障重复或呈 A、B、A 交替，且没有推进故障阶段、稳定修好反例、排除解释或补到新的错误细节。 |
+| `drifting_failures` | 同一算法连续三版实质改动，故障各异，后两次都没有上述进展。编译限于同一符号；运行限于同类检查、覆盖相同 UUID 且失败数不降。每条算法的每种评测模式最多触发一次。 |
+| `unresolved_conflict` | 同一暂停下两次 `resume` 被拒，仍无适用的稳定对照。先知协助找对照，写锁保持。 |
 
 ## 预算与上下文
 
@@ -94,16 +106,18 @@ bash src/workflow/run_operator.sh /path/to/level1/GELU /path/to/npu-kernelbench 
 
 ```json
 {
-  "tokens": 2000000, "builds": 40, "deviceSeconds": 14400, "wallSeconds": 21600,
-  "window": 262144, "generation": 16384, "repairTokens": 32768, "oracleTokens": 65536,
-  "oracleExperiments": 4, "compileSeconds": 600, "probeSeconds": 120, "fullSeconds": 2400
+  "tokens": 4000000, "builds": 40, "deviceSeconds": 14400, "wallSeconds": 21600,
+  "window": 262144, "generation": 131072, "repairTokens": 0, "oracleTokens": null,
+  "oracleExperiments": null, "compileSeconds": 600, "probeSeconds": 120, "fullSeconds": 2400
 }
 ```
 
-- 发送前用服务端 tokenizer 对实际消息、工具定义、历史思考、工具返回及生成模板计数，预留 `generation`。窗口取配置与服务端上限中的较小值。请求使用 `reasoning_effort=xhigh`、`chat_template_kwargs.enable_thinking=true` 和 `preserve_thinking=true`。Chat Completions 只提供合并生成上限，记录 `separateThinkingLimitSupported=false`。思考上限 262144、回答上限 131072 不相加。服务不支持计数或请求字段时检查模型请求记录。
-- 每轮按返回的 usage 扣费，含缓存读写和重试。缺失用量时按预留量保守记账。换算法、不兼容回滚或下一请求装不下时，重建开发会话并带回题目、当前源码、证据及待解问题。窗口溢出时还会生成摘要，使用 `evidence` 工具按 `original_brief` 给出的 ID 分页取回完整交接内容。预算与写锁继续有效。
+- 主开发和先知共享整题 `tokens`，每轮只扣服务端 `completion_tokens`，包含新生成的思考、回答和工具调用，重试同样计入。输入、历史思考、工具返回和缓存读写只占上下文。缺少有效输出用量时按本轮实际请求的 `max_tokens` 扣除。与旧实验比较时，旧版的输入加输出总量不能直接当作新版消耗。
+- 发送前用服务端 tokenizer 对完整输入计数。`max_tokens` 取 `generation`、模型生成上限、窗口剩余空间、可用生成预算的最小值。例如 262144 的窗口已用 200000，预算充足时还能生成 62144。请求使用 `reasoning_effort=xhigh`、`chat_template_kwargs.enable_thinking=true` 和 `preserve_thinking=true`。Chat Completions 只提供合并生成上限，记录 `separateThinkingLimitSupported=false`。
+- 换算法、不兼容回滚或下一请求装不下时，重建会话并带回该角色的交接内容。窗口溢出时还会生成摘要，使用 `evidence` 工具按 `original_brief` 给出的 ID 分页取回完整交接内容。预算与写锁继续有效。
 - 同一阶段内，工具返回再次填满窗口时可继续重建。若压缩后的交接材料本身也放不下，宿主以 `context_window_exceeded` 结束主开发。阶段超时保留版本、写锁、证据、预算和恢复说明。
-- 编译及每次正式全测各计一次构建。实验执行前检查可用时长和次数，并为修复、承诺的回归与最终复验留量。输入有风险且尚缺实测指纹时，额外预留两次探针额度用于普通基线和独立副本。主动咨询和自动调查共享整题预算。一次两组各两次的对照消耗四次实验。设备时间保守计入租约等待与进程开销。
+- 编译及每次正式全测各计一次构建。实验执行前检查可用时长和次数，并为修复、承诺的回归与最终复验留量。输入有风险且尚缺实测指纹时，额外预留两次探针额度用于普通基线和独立副本。设备时间保守计入租约等待与进程开销。
+- `oracleTokens` 和 `oracleExperiments` 默认为 `null`，不另限每张委托的生成量和实验次数。`repairTokens` 默认为 0，先知可以用完剩余生成预算，届时主开发无法再请求模型。需要留量时可显式设置这三项；旧配置中的数字仍生效，0 表示零额度。一次 `oracle_probe` 消耗一次实验，一组默认的 `compare_runs` 消耗四次。整题时限、设备和复验预留仍生效。
 
 ## 查回决策原件
 

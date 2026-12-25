@@ -5,9 +5,10 @@ import type { Data } from '../types.js'
 import { controlledPayload } from './provider.js'
 
 export const defaults = {
-  tokens: 2_000_000, builds: 40, deviceSeconds: 14_400, wallSeconds: 21_600,
-  window: 262_144, generation: 16_384, repairTokens: 32_768, oracleTokens: 65_536,
-  oracleExperiments: 4, compileSeconds: 600, probeSeconds: 120, fullSeconds: 2400,
+  tokens: 4_000_000, builds: 40, deviceSeconds: 14_400, wallSeconds: 21_600,
+  window: 262_144, generation: 131_072, repairTokens: 0,
+  oracleTokens: null as number | null, oracleExperiments: null as number | null,
+  compileSeconds: 600, probeSeconds: 120, fullSeconds: 2400,
 }
 export type Limits = typeof defaults
 export type Charge = 'compile' | 'probe' | 'full' | 'verify' | 'independent'
@@ -31,11 +32,12 @@ export class TaskBudget {
   private pending?: Pending
   constructor(options: Partial<Limits> = {}) {
     for (const [key, value] of Object.entries(options)) {
-      if (!Object.hasOwn(defaults, key) || !Number.isSafeInteger(value) || value < 0) throw new Error(`Invalid Controlled budget: ${key}`)
+      if (value === null && (key === 'oracleTokens' || key === 'oracleExperiments')) continue
+      if (!Object.hasOwn(defaults, key) || value === null || !Number.isSafeInteger(value) || value < 0) throw new Error(`Invalid Controlled budget: ${key}`)
     }
     this.limits = { ...defaults, ...options }
     if (!this.limits.generation || !this.limits.probeSeconds || !this.limits.fullSeconds ||
-        !this.limits.compileSeconds || this.limits.generation >= this.limits.window || this.limits.window > 262144 ||
+        !this.limits.compileSeconds || !this.limits.window || this.limits.window > 262144 ||
         this.limits.generation > 131072) throw new Error('Invalid Controlled request limits')
   }
   beginCommission() { this.commission = { tokens: 0, experiments: 0 } }
@@ -45,18 +47,20 @@ export class TaskBudget {
   }
   checkUsage(oracle: boolean) {
     const left = this.remaining()
-    if (left.tokens < 0 || (oracle && (left.oracleTokens < 0 || left.tokens < this.limits.repairTokens))) {
+    if (left.tokens < 0 || (oracle && left.oracleTokens < 0)) {
       throw new Exhausted('controlled_token_budget_exhausted')
     }
   }
   remaining() {
     const l = this.limits
+    const tokens = l.tokens - this.used.tokens
+    const available = tokens - l.repairTokens
     return {
-      tokens: l.tokens - this.used.tokens, builds: l.builds - this.used.builds,
+      tokens, builds: l.builds - this.used.builds,
       deviceSeconds: Math.floor(l.deviceSeconds - this.used.deviceSeconds),
       wallSeconds: Math.floor(l.wallSeconds - (performance.now() - this.start) / 1000),
-      oracleTokens: l.oracleTokens - this.commission.tokens,
-      oracleExperiments: l.oracleExperiments - this.commission.experiments,
+      oracleTokens: l.oracleTokens === null ? available : Math.min(available, l.oracleTokens - this.commission.tokens),
+      oracleExperiments: l.oracleExperiments === null ? null : l.oracleExperiments - this.commission.experiments,
       reserved: { tokensForRepair: l.repairTokens, buildsForVerification: 1, secondsForVerification: l.fullSeconds },
     }
   }
@@ -78,7 +82,7 @@ export class TaskBudget {
     const repairSeconds = fullSeconds + (1 + (options.repairProbes ?? 0)) * probeSeconds
     const reserved = (final ? 0 : fullSeconds) + (repair ? repairSeconds : 0) + independent
     const wall = reserved + (repair ? compileSeconds : 0)
-    if (oracle && count > remain.oracleExperiments) throw new Exhausted('commission experiment limit')
+    if (oracle && remain.oracleExperiments !== null && count > remain.oracleExperiments) throw new Exhausted('commission experiment limit')
     if (remain.builds < Number(build) + (final ? 0 : 1) + (repair ? 2 : 0)) throw new Exhausted('build budget or verification reserve')
     if (remain.wallSeconds < wall + count * seconds) throw new Exhausted('wall time or verification reserve')
     if (action !== 'compile' && remain.deviceSeconds < reserved + count * seconds) throw new Exhausted('device time or verification reserve')
@@ -96,27 +100,25 @@ export class TaskBudget {
       if (action !== 'compile') this.used.deviceSeconds += (performance.now() - started) / 1000
     }
   }
-  private reserve(role: string, input: number, window: number, source: string, session?: string) {
-    const l = this.limits
-    const remain = this.remaining()
-    const oracle = role === 'oracle'
+  private reserve(role: string, input: number, window: number, limit: number, source: string, session?: string) {
     if (!Number.isSafeInteger(input) || input <= 0 || !Number.isSafeInteger(window) || window <= 0) {
       throw new Error('Invalid provider token count or model window')
     }
-    if (input + l.generation > window) throw new Error('controlled_context_full')
-    const needed = input + l.generation
-    if (remain.tokens < needed + (oracle ? l.repairTokens : 0) || (oracle && remain.oracleTokens < needed)) {
-      throw new Exhausted('controlled_token_budget_exhausted')
-    }
-    if (remain.wallSeconds <= this.modelWallReserve(oracle)) throw new Exhausted('controlled_wall_budget_exhausted')
-    this.pending = { role, input, generation: l.generation, session, source, window }
+    if (input >= window) throw new Error('controlled_context_full')
+    const generation = Math.min(limit, window - input)
+    this.pending = { role, input, generation, session, source, window }
+    return generation
   }
   /** Count the final provider request including tools and retained reasoning on every turn. */
   stream(role: string, spec: PiModel): AgentOptions['streamFn'] {
     return async (model, context, options) => {
       const window = Math.min(this.limits.window, model.contextWindow || 262144)
-      const generation = this.limits.generation
       try {
+        const remain = this.remaining()
+        const oracle = role === 'oracle'
+        let generation = Math.min(this.limits.generation, model.maxTokens, oracle ? remain.oracleTokens : remain.tokens)
+        if (generation <= 0) throw new Exhausted('controlled_token_budget_exhausted')
+        if (remain.wallSeconds <= this.modelWallReserve(oracle)) throw new Exhausted('controlled_wall_budget_exhausted')
         if (!spec.countPayload) {
           if (!spec.countTranscript && !model.api.startsWith('faux:')) {
             throw new Error('Controlled requires a provider token counter (countPayload or countTranscript)')
@@ -126,7 +128,7 @@ export class TaskBudget {
           const tokens = spec.countTranscript
             ? await spec.countTranscript(context)
             : Math.ceil(JSON.stringify(context.messages).length / 4)
-          this.reserve(role, tokens, window, spec.countTranscript ? 'transcript' : 'estimated', options?.sessionId)
+          generation = this.reserve(role, tokens, window, generation, spec.countTranscript ? 'transcript' : 'estimated', options?.sessionId)
         }
         return await spec.streamFn(model, context, {
           ...options, maxRetries: 0, maxTokens: generation, reasoning: 'xhigh',
@@ -135,7 +137,7 @@ export class TaskBudget {
             const payload = controlledPayload(replacement === undefined ? raw : replacement, generation, spec.effortField)
             if (spec.countPayload) {
               const count = await spec.countPayload(payload, options?.signal)
-              this.reserve(role, count.tokens, Math.min(window, count.window ?? window), count.source, options?.sessionId)
+              payload.max_tokens = this.reserve(role, count.tokens, Math.min(window, count.window ?? window), generation, count.source, options?.sessionId)
             }
             return payload
           },
@@ -160,7 +162,8 @@ export class TaskBudget {
     const count = (n: number) => Number.isSafeInteger(n) && n > 0 ? n : 0
     const reported = count(usage.input) + count(usage.cacheRead) + count(usage.cacheWrite)
     const output = count(usage.output)
-    const spent = Math.max(count(usage.totalTokens), (reported || reservation.input) + (output || reservation.generation))
+    // Chat Completions already includes reasoning in output. Replayed context only consumes window space.
+    const spent = output || reservation.generation
     this.used.tokens += spent
     if (reservation.role === 'oracle') this.commission.tokens += spent
     return { ...reservation, reported, output, spent, stopReason: message.stopReason,

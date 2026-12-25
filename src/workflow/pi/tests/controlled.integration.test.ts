@@ -16,7 +16,7 @@ import type { Limits } from '../src/controlled/budget.js'
 const repository = fileURLToPath(new URL('../../../../', import.meta.url))
 const python = process.env.SEAM_TEST_PYTHON || 'python3'
 const json = (value: unknown) => fauxAssistantMessage(JSON.stringify(value))
-const tool = (name: string, args: Record<string, string | number>) => fauxAssistantMessage(fauxToolCall(name, args), { stopReason: 'toolUse' })
+const tool = (name: string, args: Parameters<typeof fauxToolCall>[1]) => fauxAssistantMessage(fauxToolCall(name, args), { stopReason: 'toolUse' })
 const edit = (oldText: string, newText: string) => tool('edit', { path: 'sources/main.py', oldText, newText })
 const plan = json({ algorithm: 'vector', tiling: 'shared contract', precision: 'float32', symbols: ['SetHF32'] })
 const submit = json({ action: 'submit' })
@@ -437,7 +437,7 @@ test('BatchMatmul-038: real tools cannot edit or replace while paused; a stable 
   assert.match(checks[3]!, /paused/)
   assert.match(checks[4]!, /PASSED|failures/)
   assert.match(checks[5]!, /paused_submission_rejected/)
-  assert.equal(checks[6], 'evidence,compare_runs')
+  assert.equal(checks[6], 'read,lookup,evidence,oracle_probe,compare_runs')
   assert.equal(checks[7], 'synchronization')
   assert.match(checks[8]!, /investigation_returned/)
   assert.ok(result.decisions.find(d => d.reason === 'resume_evidence_insufficient').after.paused)
@@ -475,7 +475,7 @@ test('progress is not cut off by the old stagnation threshold; the first repeate
   ])
   const result = await run()
   assert.equal(result.status, 'complete', result.details)
-  assert.deepEqual(tools, ['evidence', 'compare_runs'])
+  assert.ok(tools.includes('lookup') && !tools.includes('write'))
   assert.equal(result.decisions.filter(d => d.event === 'session' && d.role === 'oracle').length, 1)
   assert.equal(result.decisions.filter(d => d.event === 'compile').length, 6)
   assert.equal(result.decisions.filter(d => d.event === 'session' && d.role === 'developer').length, 1)
@@ -628,7 +628,7 @@ test('exhausted wall time stops before a model or evaluator can run', async t =>
 })
 
 test('an oracle cannot spend the repair allowance, and the same developer can finish with the reserved tokens', async t => {
-  const { faux, run } = await fixture(t, 'repair', { tokens: 100000, repairTokens: 99000 })
+  const { faux, run } = await fixture(t, 'repair', { tokens: 100000, repairTokens: 100000 })
   faux.setResponses([...initial('NEW_BAD'), consult, edit('NEW_BAD', 'FIXED'), submit])
   const result = await run()
   assert.equal(result.status, 'complete', result.details)
@@ -728,7 +728,8 @@ async function streamingLauncher(t: TestContext, scenario: 'success' | 'retry_bu
     response({ role: 'assistant', reasoning_content: 'fixture-marker-' + i })
     response(delta)
     response({}, 'tool_calls' in delta ? 'tool_calls' : 'stop')
-    emit({ id: 'fixture' + i, choices: [], usage: { prompt_tokens: 400 + i, completion_tokens: 40, total_tokens: 440 + i } })
+    emit({ id: 'fixture' + i, choices: [], usage: { prompt_tokens: 400 + i, completion_tokens: 40, total_tokens: 440 + i,
+      prompt_tokens_details: { cached_tokens: 300 }, completion_tokens_details: { reasoning_tokens: 25 } } })
     res.end('data: [DONE]\n\n')
   })
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -740,7 +741,7 @@ async function streamingLauncher(t: TestContext, scenario: 'success' | 'retry_bu
   const output = join(root, 'launcher')
   const budget = join(root, 'limits.json')
   await writeFile(budget, JSON.stringify({ window: 16384, generation: 2048,
-    ...(scenario === 'retry_budget' ? { tokens: 2450 } : {}) }))
+    ...(scenario === 'retry_budget' ? { tokens: 40 } : {}) }))
   const args = [join(repository, 'src/workflow/run_operator.sh'), workspace, kb, '--workflow', 'controlled',
     '--python', pythonBin, '--operator-output-dir', output, '--run-id', 'stream', '--target-soc', 'Ascend910B',
     '--controlled-budget', budget, '--base-url', 'http://127.0.0.1:' + address.port + '/v1']
@@ -772,7 +773,7 @@ test('launcher and local streaming endpoint: Qwen fields, replay, tool definitio
   assert.ok(calls[1].messages.some((m: any) => m.reasoning_content === 'fixture-marker-1'))
   assert.ok(calls[4].messages.some((m: any) => m.reasoning_content === 'fixture-marker-4'))
   assert.ok(calls[4].messages.some((m: any) => m.role === 'tool' && m.content.includes('solution_spec.json')))
-  assert.equal(snapshot.state.controlled.budget.tokens, 2000000 - (440 * 5 + 15))
+  assert.equal(snapshot.state.controlled.budget.tokens, 4_000_000 - 40 * 5)
   await assert.rejects(stat(join(output, 'workspace/history.md')), /ENOENT/)
 })
 
@@ -785,16 +786,17 @@ test('a strict tokenizer can use full chat rendering without losing tools, templ
   assert.ok(calls.every(p => p.tools.length && p.reasoning_effort === undefined &&
     p.chat_template_kwargs.reasoning_effort === 'xhigh' && p.chat_template_kwargs.preserve_thinking))
   assert.ok(calls[4].messages.some((m: any) => m.reasoning_content === 'fixture-marker-4'))
-  assert.equal(snapshot.state.controlled.budget.tokens, 2000000 - (440 * 5 + 15))
+  assert.equal(snapshot.state.controlled.budget.tokens, 4_000_000 - 40 * 5)
 })
 
-test('a JSON correction request is counted and denied before transmission when it would exceed the token budget', async t => {
+test('a JSON correction stops before transmission after the last generated token is spent', async t => {
   const { snapshot, calls, tokenized, output } = await streamingLauncher(t, 'retry_budget')
   assert.equal(snapshot.status, 'failed', JSON.stringify(snapshot.state.controlled))
   assert.equal(snapshot.state.controlled.reason, 'budget_exhausted')
-  assert.equal(snapshot.state.controlled.budget.tokens, 2450 - 441)
-  assert.equal(tokenized.length, 2)
+  assert.equal(snapshot.state.controlled.budget.tokens, 0)
+  assert.equal(tokenized.length, 1)
   assert.equal(calls.length, 1)
+  assert.equal(calls[0].max_tokens, 40)
   await assert.rejects(stat(join(output, 'workspace/solution.json')), /ENOENT/)
 })
 
@@ -994,7 +996,92 @@ test('release checks reject a single pair, another hash, a wrong repair directio
   assert.equal(await readFile(join(workspace, 'sources/main.py'), 'utf8'), source('ASYNC_BAD'))
 })
 
-test('the oracle can inspect the frozen source and trace but cannot browse unrelated evidence or change it', async t => {
+test('planning consults can cite KB results and return to planning without granting edits', async t => {
+  const { run, faux } = await fixture(t)
+  let advice: any
+  faux.setResponses([
+    json({ action: 'consult', question: 'Is HF32 viable?', criterion: 'Check the CANN signature' }),
+    tool('lookup', { mode: 'symbol', query: 'SetHF32' }),
+    ctx => json({ verdict: 'narrowed', evidence: [JSON.parse(lastBody(ctx)).id], scope: 'plan', next_check: 'check target headers' }),
+    ctx => { advice = JSON.parse(lastBody(ctx).split('\n').at(-2)!); return plan },
+    ...initial('OK').slice(1),
+  ])
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  assert.equal(advice.route, 'plan')
+  assert.equal(advice.can_edit, false)
+  assert.match(advice.consultation.evidence[0], /^lookup-/)
+  assert.equal(result.decisions.filter(d => d.event === 'session' && d.role === 'developer').length, 1)
+})
+
+test('oracle can reduce a sequence and mark a single input, without turning diagnostic passes into unlocks', async t => {
+  const { run, faux, kb } = await fixture(t, 'repair', { oracleExperiments: 2 })
+  const hypothesis = { prediction: 'only a preceding call corrupts the tail', falsifier: 'a marked singleton fails' }
+  const sequence = tool('oracle_probe', { uuids: ['case-036', 'case-031', 'case-038'], ...hypothesis })
+  const markers = [{ input: '0', axis: 0, value: 1 }]
+  const probe = tool('oracle_probe', { uuids: ['case-038'], sync: 'blocking', markers, ...hypothesis })
+  let diagnostic: any, handoff: any
+  faux.setResponses([...initial('ASYNC_BAD'), consult, sequence, probe,
+    ctx => { diagnostic = JSON.parse(lastBody(ctx)); return probe },
+    () => json({ verdict: 'narrowed', evidence: [diagnostic.id], scope: 'marked data only', next_check: 'compare original inputs' }),
+    ctx => { handoff = JSON.parse(lastBody(ctx).split('\n').at(-2)!); return resume(handoff.candidate_sha256, diagnostic.id) },
+    stop])
+  const result = await run()
+  assert.equal(result.state.reason, 'no_verifiable_solution', result.details)
+  assert.ok(diagnostic.diagnostic_only && diagnostic.complete && diagnostic.failures.length === 0)
+  assert.equal(handoff.consultation.verdict, 'narrowed')
+  assert.ok(result.state.paused && result.decisions.some(d => d.reason === 'resume_evidence_insufficient'))
+  assert.ok(result.decisions.some(d => d.event === 'denied' && d.reason.includes('commission experiment limit')))
+  const trials = (await lines(join(kb, 'executions.jsonl'))).filter(e => e.traces.includes('/oracle_probe-'))
+  assert.deepEqual(trials.map(e => e.uuids), [['case-036', 'case-031', 'case-038'], ['case-038']])
+  assert.deepEqual(await parse(join(trials[1].task, 'markers.json')), markers)
+  assert.deepEqual(await parse(join(trials[0].task, 'case_indices.json')), { 'case-036': 6, 'case-031': 1, 'case-038': 8 })
+})
+
+test('a stuck pause commissions one investigation and still requires a real contrast', async t => {
+  const { run, faux } = await fixture(t)
+  const guess = resume('wrong', 'missing')
+  faux.setResponses([...initial('ASYNC_BAD'), guess, guess,
+    json({ verdict: 'unresolved', evidence: [], scope: '038', next_check: 'check the stream' }), guess, stop])
+  const result = await run()
+  assert.equal(result.state.reason, 'no_verifiable_solution', result.details)
+  assert.deepEqual(result.decisions.filter(d => d.event === 'session' && d.role === 'oracle').map(d => d.after.oracle_trigger), ['unresolved_conflict'])
+  assert.ok(result.state.paused)
+})
+
+test('three changing failure sets without progress trigger investigation with earlier attempts', async t => {
+  const { run, faux } = await fixture(t)
+  const both = json({ action: 'submit', branches: [branch, { ...branch, value: 39 }] })
+  let ticket: any
+  faux.setResponses([...initial('NEW_BAD').slice(0, -1), both, edit('NEW_BAD', 'ALTERNATIVE'), both,
+    edit('ALTERNATIVE', 'NEW_BAD ALTERNATIVE'), both,
+    ctx => {
+      ticket = JSON.parse(lastBody(ctx).split('\n').at(-2)!)
+      return json({ verdict: 'narrowed', evidence: ['card'], scope: 'tail', next_check: 'audit both branches' })
+    }, edit('NEW_BAD ALTERNATIVE', 'FIXED'), submit])
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  assert.equal(ticket.trigger, 'drifting_failures')
+  assert.equal(ticket.plan.tiling, 'shared contract')
+  assert.match(ticket.prior_attempts[0].failure, /case-038/)
+  assert.match(ticket.prior_attempts[1].failure, /case-039/)
+  assert.ok(ticket.prior_attempts.every((f: any) => !ticket.evidence.includes(f.version)))
+})
+
+test('expanding fast coverage is not evidence that failures are drifting', async t => {
+  const { run, faux, kb } = await fixture(t)
+  const first = json({ action: 'submit', branches: [branch] })
+  const expanded = json({ action: 'submit', branches: [branch, { ...branch, value: 39 }] })
+  faux.setResponses([...initial('NEW_BAD').slice(0, -1), first, edit('NEW_BAD', 'ALTERNATIVE'), expanded,
+    edit('ALTERNATIVE', 'NEW_BAD ALTERNATIVE'), expanded, edit('NEW_BAD ALTERNATIVE', 'FIXED'), submit])
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  const fast = (await lines(join(kb, 'executions.jsonl'))).filter(e => e.traces.includes('/fast-'))
+  assert.ok(!fast[0].uuids.includes('case-039') && fast[1].uuids.includes('case-039'))
+  assert.equal(result.sessions.oracle, undefined)
+})
+
+test('the oracle can inspect research, frozen source and trace but cannot change the candidate', async t => {
   const { run, faux, workspace } = await fixture(t)
   let observation = ''
   const received: string[] = []
@@ -1016,7 +1103,7 @@ test('the oracle can inspect the frozen source and trace but cannot browse unrel
   assert.equal(result.state.reason, 'no_verifiable_solution', result.details)
   assert.match(received[0]!, /NEW_BAD/)
   assert.match(received[1]!, /Trace original: mismatch at K=38/)
-  assert.match(received[2]!, /not in this commission/)
+  assert.match(received[2]!, /"knowledge"/)
   assert.match(received[3]!, /not found|unknown tool|not available/i)
   assert.equal(await readFile(join(workspace, 'sources/main.py'), 'utf8'), source('NEW_BAD'))
 })
@@ -1252,7 +1339,7 @@ test('an unfit compact handoff stops without looping or charging a model call', 
   const { run } = await fixture(t, 'window', { window: 500, generation: 450 })
   const result = await run()
   assert.equal(result.state.reason, 'context_window_exceeded', result.details)
-  assert.equal(result.state.budget.tokens, 2_000_000)
+  assert.equal(result.state.budget.tokens, 4_000_000)
   assert.equal(result.decisions.filter(d => d.event === 'session' && d.reason === 'window').length, 1)
 })
 

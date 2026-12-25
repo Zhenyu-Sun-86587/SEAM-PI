@@ -5,7 +5,7 @@ import type { ControlledAgent, PiModel } from '../pi-agent.js'
 import type { Data, Execution, Handler, Result } from '../types.js'
 import { controlledOperations, type DomainBridge } from '../bridge.js'
 import { AttemptTimeout, Exhausted, TaskBudget, type Limits } from './budget.js'
-import { bad, belongsTo, caseDelta, comparable, compare, failedSignature, fullPass, matchesRegression, mismatchedInputs, valid,
+import { bad, belongsTo, caseDelta, comparable, compare, covers, failedSignature, fullPass, matchesRegression, mismatchedInputs, valid,
   type Observation, type Regression, type Row, type Trial, type Version, type Comparison } from './evidence.js'
 import { pageText, readFileIn, restrictedTools, roleTools, sourceInventory, sourcePath, workspaceTool } from './tools.js'
 
@@ -18,6 +18,7 @@ interface Pause {
   uuid: string
   evidence: [failed: string, passed: string]
   reason: 'comparison_pending' | 'conflicting_observations'
+  rejected?: number
 }
 interface Conflict { failed: Observation; other: Observation; uuid: string }
 function opposition(a: Observation, b: Observation, uuid: string): Conflict | undefined {
@@ -26,14 +27,18 @@ function opposition(a: Observation, b: Observation, uuid: string): Conflict | un
   if (!left || !right || (left.status === 'PASSED') === (right.status === 'PASSED')) return
   return left.status === 'PASSED' ? { failed: b, other: a, uuid } : { failed: a, other: b, uuid }
 }
-interface Commission { id: string; question: string; criterion: string; version?: string; evidence: string[] }
+interface Commission {
+  id: string; question: string; criterion: string; version?: string; evidence: string[]
+  returnTo: 'plan' | 'develop'; trigger: string
+}
 interface ProbeResponse { records: Observation[]; selection?: Data; unsupported?: string }
 interface Failure {
   signature: string
   version: Version
   record: Observation
-  supplement?: Observation
   details: Set<string>
+  algorithm: number
+  madeProgress: boolean
 }
 const clip = (data: unknown, limit = 4000) => JSON.stringify(data ?? null).slice(0, limit)
 const string = (value: unknown) => typeof value === 'string' ? value.trim() : ''
@@ -57,6 +62,7 @@ export class ControlledTask {
   private readonly fresh = new Set<string>()
   private readonly compactOnRebuild = new Set<string>()
   private algorithm = 1
+  private draft = 0
   private card!: Data
   private ids: string[] = []
   private readonly evidence = new Map<string, unknown>()
@@ -110,7 +116,7 @@ export class ControlledTask {
       pending_conflicts: this.conflicts.length ? this.conflicts.map(c => ({ uuid: c.uuid, evidence: [c.failed.id, c.other.id] })) : undefined,
       input_risk: this.risk, input_risk_evidence: this.observedRisk,
       can_edit: !this.pause && this.route === 'develop', outcome: this.outcome,
-      commission: this.commission?.id, budget: this.budget.remaining() }
+      commission: this.commission?.id, oracle_trigger: this.commission?.trigger, budget: this.budget.remaining() }
   }
   private async log(event: string, before: Data, details: Data = {}) {
     const after = this.state()
@@ -149,6 +155,7 @@ export class ControlledTask {
     this.primary = this.verification = this.independentCheck = this.inputBaseline = undefined
   }
   private invalidate() {
+    this.draft++
     if (this.current) this.previous = this.current
     this.current = this.compiled = this.fast = undefined
     this.revokePass()
@@ -221,7 +228,15 @@ export class ControlledTask {
     const fresh = this.fresh.delete(role)
     if (role === 'oracle') {
       const ticket = this.commission!
+      const { algorithm, tiling, precision, branches } = this.plan ?? {}
       brief = { ...ticket, facts: this.report, excluded: [...this.excluded], scope: 'this commission only',
+        plan: this.plan && { algorithm, tiling, precision, branches }, pause: this.pause,
+        source_files: await sourceInventory(this.workspace), diagnostic_build: !!this.compiled?.build_id,
+        // Historical summaries guide the investigation but are not evidence about this build.
+        prior_attempts: this.failures.filter(f => f.version !== this.current).slice(-4).map(f => ({
+          version: f.version.id, stage: f.record.kind, failure: f.signature.slice(0, 600),
+          changes: f.version.changes.slice(0, 1200),
+        })),
         available_snapshot: this.current?.id, budget: this.budget.remaining(), task: this.card.name }
     } else {
       const files = await sourceInventory(this.workspace)
@@ -306,8 +321,9 @@ export class ControlledTask {
         const id = 'lookup-' + randomUUID()
         const answer = await this.call<Data>('lookup', { queries: [{ mode: args.mode, query: args.query }] }, signal)
         await this.save(id, answer)
+        if (role === 'oracle') this.commission!.evidence.push(id)
         result = { id, ...answer }
-      } else if (name === 'compare_runs' || name === 'replay') {
+      } else if (name === 'compare_runs' || name === 'replay' || name === 'oracle_probe') {
         result = await this.experiment(role, name, args, signal)
       } else throw new Error('Tool unavailable')
       await this.log('tool', before, argsSummary)
@@ -343,9 +359,10 @@ export class ControlledTask {
   }
   private async experiment(role: string, name: string, args: Data, signal: AbortSignal) {
     const version = this.requireVersion()
-    const uuid = string(args.uuid)
+    const uuids = name === 'oracle_probe' ? args.uuids as string[] : [string(args.uuid)]
+    const uuid = uuids.at(-1)!
     const priorRefs = this.refs
-    if (!this.ids.includes(uuid)) throw new Error('Unknown workload UUID')
+    if (uuids.some(id => !this.ids.includes(id))) throw new Error('Unknown workload UUID')
     if (role === 'oracle' && this.commission?.version !== version.id) throw new Error('Stale commission')
     const reference = this.pause?.uuid === uuid ? this.observations.get(this.pause.evidence[0]!) : this.currentCases.get(uuid)
     const original = reference?.rows.find(r => r.uuid === uuid)
@@ -360,6 +377,18 @@ export class ControlledTask {
       return response.records.map(record => ({ ...short(record), pause: this.pause }))
     }
     if (!string(args.prediction) || !string(args.falsifier)) throw new Error('Prediction and falsifier are required')
+    if (name === 'oracle_probe') {
+      if (!this.compiled?.build_id) throw new Error('No diagnostic build. Inspect source or compiler evidence instead.')
+      if (args.markers && uuids.length !== 1) throw new Error('Use markers with one UUID only')
+      const trial = { uuids, sync: args.sync ?? 'async', independent: true, markers: args.markers }
+      const id = 'probe-' + randomUUID()
+      await this.log('prediction', this.state(), { role, id, ...args, trials: 1 })
+      const { records: [record], unsupported } = await this.probes(name, { required_device, trials: [trial] }, 1, true, signal)
+      if (!record) throw new Error(unsupported || 'No probe for this version')
+      this.commission!.evidence.push(record.id)
+      await this.log('oracle_probe', this.state(), { role, id, evidence: [record.id] })
+      return { ...short(record), diagnostic_only: true, complete: valid(record), order: record.order }
+    }
     const trials: Trial[] = []
     const factor = string(args.factor)
     const id = 'comparison-' + randomUUID()
@@ -399,22 +428,25 @@ export class ControlledTask {
         r.library_id !== this.compiled?.build_id)) record.status = 'library_mismatch'
     await this.save(record.id, record)
     if (!belongsTo(this.requireVersion(), record)) throw new Error('Evaluation is not for the current frozen candidate')
+    // A reduced sequence or marked input is evidence for this commission only.
+    if (record.kind === 'oracle_probe') return
     this.observations.set(record.id, record)
     if (record.input_risk || record.kind === 'compare' && valid(record) && bad(record).some(r => r.independent_inputs)) {
       this.noteInputRisk(record.id)
     }
     this.refs = [record.id]
   }
-  private delegate(question: string, criterion: string, key: string) {
+  private delegate(question: string, criterion: string, key: string, trigger: string) {
+    const returnTo = this.route === 'plan' ? 'plan' : 'develop'
     if (!question || !criterion || this.commissions.has(key)) {
-      this.go('develop', 'no_new_investigation', this.refs)
+      this.go(returnTo, 'no_new_investigation', this.refs)
       return
     }
     this.commissions.add(key)
     this.budget.beginCommission()
     // A previous ticket, its answer, private handoff and predictions are never
     // delegated. Share only the current snapshot and its raw observations.
-    const evidence = new Set(['card'])
+    const evidence = new Set(['card', 'research', 'environment'])
     if (this.current) {
       evidence.add(this.current.id)
       for (const ref of [...this.refs, ...(this.pause?.evidence ?? [])]) {
@@ -424,7 +456,7 @@ export class ControlledTask {
         }
       }
     }
-    this.commission = { id: 'commission-' + randomUUID(), question, criterion, version: this.current?.id,
+    this.commission = { id: 'commission-' + randomUUID(), question, criterion, returnTo, trigger, version: this.current?.id,
       evidence: [...evidence] }
     this.go('oracle', 'independent_investigation')
   }
@@ -434,10 +466,11 @@ export class ControlledTask {
       const reason = string(response.reason) || string(response.error) || string(response.failure_kind)
       const exhausted = /budget|context_full|wall time|TimeoutError/.test(reason) || response.failure_kind === 'phase_timeout'
       if (this.route === 'oracle' && exhausted) {
+        const { returnTo } = this.commission!
         this.commission = undefined
         this.consultation = { verdict: 'unresolved', reason }
         if (this.pause?.reason === 'comparison_pending') return this.go('baseline', 'need_comparable_baseline')
-        return this.go('develop', 'commission_budget_exhausted')
+        return this.go(returnTo, 'commission_budget_exhausted')
       }
       if (/controlled_context_full/.test(reason)) return this.stop('failed', 'context_window_exceeded', 'Increase the window for the compact handoff: ' + reason)
       if (exhausted) return this.stop('failed', 'budget_exhausted', reason)
@@ -445,6 +478,12 @@ export class ControlledTask {
       return this.stop(external ? 'blocked' : 'failed', external ? 'model_unavailable' : 'no_verifiable_solution', reason)
     }
     this.budget.checkUsage(this.route === 'oracle')
+    if (this.route !== 'oracle' && response.action === 'consult' && this.pause?.reason !== 'comparison_pending') {
+      const question = string(response.question)
+      const source = this.current?.implementation_sha256 ?? this.draft
+      const key = `question:${this.algorithm}:${this.route}:${source}:${this.pause?.uuid ?? ''}:${question.toLowerCase()}`
+      return this.delegate(question, string(response.criterion), key, 'consult')
+    }
     if (this.route === 'plan') {
       this.plan = response
       const symbols = list(response.symbols).filter(s => typeof s === 'string' && s.trim()).slice(0, 12)
@@ -464,17 +503,14 @@ export class ControlledTask {
       await this.save(commission.id, { commission, response, stale })
       this.commission = undefined
       if (this.pause?.reason === 'comparison_pending') return this.go('baseline', 'need_comparable_baseline', [...this.refs, commission.id])
-      return this.go('develop', stale ? 'rejected_advice' : 'investigation_returned', [...this.refs, commission.id])
+      return this.go(commission.returnTo, stale ? 'rejected_advice' : 'investigation_returned', [...this.refs, commission.id])
     }
     if (this.route !== 'develop') throw new Error('Unexpected response')
     if (response.action === 'stop') return this.stop('failed', 'no_verifiable_solution', string(response.reason) || 'Review the remaining counterexamples')
     if (this.pause?.reason === 'comparison_pending') return this.go('baseline', 'need_comparable_baseline')
-    if (response.action === 'consult') {
-      return this.delegate(string(response.question), string(response.criterion),
-        'question:' + string(response.question).toLowerCase() + ':' + this.current?.implementation_sha256)
-    }
     if (response.action === 'replan') {
       this.algorithm++
+      this.plan = undefined
       this.newExclusions.clear()
       return this.go('plan', 'algorithm_change')
     }
@@ -519,7 +555,18 @@ export class ControlledTask {
     if (!lock || !comparison || !this.matchesPause(comparison, lock) || response.candidate_sha256 !== lock.candidate_sha256 ||
         !comparison.comparable || !comparison.stable || !comparison.eliminated ||
         !comparison.fix_direction || response.fix_direction !== comparison.fix_direction || !string(response.repair) ||
-        regression?.uuid !== lock.uuid || regression?.sync !== 'async') return this.go('develop', 'resume_evidence_insufficient')
+        regression?.uuid !== lock.uuid || regression?.sync !== 'async') {
+      if (lock) {
+        lock.rejected = (lock.rejected ?? 0) + 1
+        const hasContrast = [...this.comparisons.values()].some(c => c.stable && this.matchesPause(c, lock))
+        if (lock.rejected === 2 && !hasContrast) {
+          return this.delegate(`What explains the conflicting outcomes for ${lock.uuid}?`,
+            'Find a reproducible contrast for the paused case, or identify the missing control.',
+            `conflict:${lock.version}:${lock.uuid}`, 'unresolved_conflict')
+        }
+      }
+      return this.go('develop', 'resume_evidence_insufficient')
+    }
     const failed = this.observations.get(comparison.failed_evidence!)!
     // A blocking-only failure needs both its exact replay and the promised
     // async control. An independent failure must replay with independent data.
@@ -667,16 +714,27 @@ export class ControlledTask {
         details.add(extra.uuid)
       }
     }
-    const newDetails = [...details].some(uuid => !matching?.details.has(uuid))
+    const newDetails = [...details].some(uuid => !(matching ?? previous)?.details.has(uuid))
     const reason = passedCompile ? 'advanced_past_compile' : repeated || cycle ? 'repeat_reviewed' : 'repair_in_session'
-    this.report.progress = { signature, repeated, cycle, changed, advanced, stable_fixes: stable, eliminated, newDetails, progress }
-    this.failures.push({ signature, version, record, supplement, details })
-    if (changed && (repeated || cycle) && !progress && !newDetails) {
-      this.refs = [...new Set([...this.refs, previous.record.id, ...(previous.supplement ? [previous.supplement.id] : [])])]
-      const key = cycle ? 'cycle:' + [previous.signature, signature].sort().join('|') : 'repeat:' + signature
+    // Three different failures can also mean we reached new code or tested more cases.
+    const earlier = this.failures.at(-2)
+    const drifting = earlier && previous && earlier.algorithm === this.algorithm && !previous.madeProgress && !repeated && !cycle &&
+      previous.signature !== earlier.signature && previous.version.implementation_sha256 !== earlier.version.implementation_sha256 &&
+      earlier.record.kind === record.kind && previous.record.kind === record.kind &&
+      (record.mode === 'compile'
+        ? !!record.diagnostic?.symbol && [earlier, previous].every(f => f.record.diagnostic?.symbol === record.diagnostic?.symbol)
+        : covers(record.expected, earlier.record) && covers(record.expected, previous.record) &&
+          bad(record).length >= bad(previous.record).length && bad(previous.record).length >= bad(earlier.record).length)
+    this.report.progress = { signature, repeated, cycle, drifting, changed, advanced, stable_fixes: stable, eliminated, newDetails, progress }
+    this.failures.push({ signature, version, record, details, algorithm: this.algorithm, madeProgress: progress || newDetails })
+    if (changed && (repeated || cycle || drifting) && !progress && !newDetails) {
+      const key = drifting ? `drift:${this.algorithm}:${record.mode}` :
+        cycle ? 'cycle:' + [previous.signature, signature].sort().join('|') : 'repeat:' + signature
       if (!this.commissions.has(key)) {
-        return this.delegate('Which observation distinguishes the remaining causes of ' + signature + '?',
-          'Use a minimal discriminating check. Return evidence or the next test. No score-based inference.', key)
+        return this.delegate(drifting ? 'Why are successive fixes moving the failure instead of resolving it?' :
+          'Which observation distinguishes the remaining causes of ' + signature + '?',
+          'Use a minimal discriminating check. Return evidence or the next test. No score-based inference.', key,
+          drifting ? 'drifting_failures' : cycle ? 'alternating_failures' : 'repeated_failure')
       }
     }
     this.go('develop', reason)

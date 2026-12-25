@@ -198,7 +198,69 @@ def _observed_device(npu, visible: str) -> int | None:
     return int(card) if card.isdecimal() else None
 
 
-def _baseline(evaluator, definition, workload, device, config, independent):
+def validate_markers(markers) -> None:
+    if not isinstance(markers, list) or not markers:
+        raise ValueError("oracle markers must be a nonempty list")
+    for marker in markers:
+        if not isinstance(marker, dict) or set(marker) - {"input", "value", "axis"}:
+            raise ValueError("invalid oracle marker fields")
+        name, value = marker.get("input"), marker.get("value")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("oracle marker input must be a name or index string")
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError(f"oracle marker {name!r} requires a finite numeric value")
+        if "axis" in marker and (type(marker["axis"]) is not int or marker["axis"] < 0):
+            raise ValueError(f"oracle marker {name!r} requires a nonnegative integer axis")
+
+
+def _apply_markers(inputs, definition, markers) -> None:
+    import torch
+
+    if not isinstance(inputs, (dict, list, tuple)):
+        raise ValueError("oracle markers require named or positional inputs")
+    # The definition fixes positional order even for reordered keyword inputs.
+    named = isinstance(inputs, dict)
+    names = list(getattr(definition, "inputs", None) or (inputs if named else []))
+    targets = {}
+    for marker in markers:
+        name, value, axis = marker["input"], marker["value"], marker.get("axis")
+        try:
+            if name.isdecimal():
+                key = names[int(name)] if named else int(name)
+            else:
+                key = name if named else names.index(name)
+            tensor = inputs[key]
+        except (IndexError, KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"unknown oracle marker input {name!r}") from exc
+        if key in targets:
+            raise ValueError(f"duplicate oracle marker for input {name!r}")
+        if not torch.is_tensor(tensor) or not tensor.is_floating_point() or not tensor.numel():
+            raise ValueError(f"oracle marker {name!r} needs a nonempty floating-point tensor")
+        if axis is not None and axis >= tensor.ndim:
+            raise ValueError(
+                f"oracle marker {name!r} axis {axis} out of range for rank {tensor.ndim}"
+            )
+        limit = torch.finfo(tensor.dtype).max
+        if value < -limit or value + (tensor.shape[axis] - 1 if axis is not None else 0) > limit:
+            raise ValueError(f"oracle marker {name!r} exceeds the range of {tensor.dtype}")
+        others = inputs.items() if named else enumerate(inputs)
+        if _shares(tensor, [x for k, x in others if k != key]):
+            raise ValueError(f"oracle marker {name!r} shares storage with another input")
+        targets[key] = (tensor, value, axis)
+
+    with torch.inference_mode():
+        for tensor, value, axis in targets.values():
+            if axis is None:
+                tensor.fill_(float(value))
+            else:
+                shape = [1] * tensor.ndim
+                shape[axis] = tensor.shape[axis]
+                # Compute only the 1-D ramp on CPU before rounding to the input dtype.
+                ramp = torch.arange(shape[axis], dtype=torch.float64, device="cpu") + float(value)
+                tensor.copy_(ramp.to(tensor.dtype).to(tensor.device).reshape(shape))
+
+
+def _baseline(evaluator, definition, workload, device, config, independent, markers=None):
     """Let KernelBench prepare the exact case and construct its native handle.
 
     The reference can write in place. Copying the handle after build_baseline
@@ -212,6 +274,8 @@ def _baseline(evaluator, definition, workload, device, config, independent):
     def observe_reference(*args, **kwargs):
         nonlocal initial
         inputs = kwargs["inputs"] if "inputs" in kwargs else args[1]
+        if markers is not None:
+            _apply_markers(inputs, definition, markers)
         initial = _input_state(inputs)
         if independent:
             # Preserve positional lists, named inputs, optional values and any
@@ -234,7 +298,7 @@ def _baseline(evaluator, definition, workload, device, config, independent):
     return baseline, initial
 
 
-def probe(directory: Path, definition, solution, independent: bool) -> None:
+def probe(directory: Path, definition, solution, independent: bool, markers=None) -> None:
     import torch
     import torch_npu  # noqa: F401
     from npu_kernelbench.cli.config import BenchmarkConfig
@@ -280,10 +344,13 @@ def probe(directory: Path, definition, solution, independent: bool) -> None:
             "device": None,
             "input_source": "KernelBench.build_baseline",
         }
+        if markers:
+            provenance["input_source"] = "KernelBench.build_baseline+oracle_markers"
+            provenance["markers"] = markers
         stage = "reference"
         try:
             baseline, initial = _baseline(
-                evaluator, definition, workload, "npu:0", config, independent
+                evaluator, definition, workload, "npu:0", config, independent, markers
             )
             torch.npu.synchronize()
             provenance["device"] = _observed_device(torch.npu, visible)
@@ -347,6 +414,9 @@ def main():
         build(directory, definition, solution, int(timeout))
     elif operation in {"probe", "independent"}:
         probe(directory, definition, solution, operation == "independent")
+    elif operation == "oracle_probe":
+        markers = load(directory, "markers.json")
+        probe(directory, definition, solution, independent=True, markers=markers)
     else:
         raise ValueError("unknown diagnostic operation")
 

@@ -6,7 +6,7 @@ import type { Data } from '../types.js'
 
 export const roleTools: Record<string, string[]> = {
   developer: ['read', 'write', 'edit', 'lookup', 'evidence', 'replay', 'compare_runs'],
-  oracle: ['evidence', 'compare_runs'],
+  oracle: ['read', 'lookup', 'evidence', 'oracle_probe', 'compare_runs'],
 }
 const string = Type.String({ minLength: 1 })
 const page = { offset: Type.Optional(Type.Integer({ minimum: 0 })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 65536 })) }
@@ -17,6 +17,13 @@ const tools = {
   lookup: ['Query the pinned CANN index and fallback cards.', { mode: Type.Union(['example', 'symbol', 'search', 'error'].map(s => Type.Literal(s))), query: string }],
   evidence: ['Read a supplied evidence ID. Optional file selects a named artifact or sources/... within a snapshot.', { id: string, file: Type.Optional(string), ...page }],
   replay: ['Replay a single current counterexample in a fresh process. This alone cannot lift a pause.', { uuid: string, sync: Type.Union([Type.Literal('async'), Type.Literal('blocking')]) }],
+  oracle_probe: ['Run the frozen build once on the listed UUIDs in order, with separate reference inputs. Shorten a failing sequence or mark floating inputs of a single case. Each marker selects an input by name or zero-based index string and fills it with value, plus the coordinate along axis if supplied. Diagnostic only; use compare_runs for a release check.', {
+    uuids: Type.Array(string, { minItems: 1, uniqueItems: true }), prediction: string, falsifier: string,
+    sync: Type.Optional(Type.Union([Type.Literal('async'), Type.Literal('blocking')])),
+    markers: Type.Optional(Type.Array(Type.Object({
+      input: string, value: Type.Number(), axis: Type.Optional(Type.Integer({ minimum: 0 })),
+    }, { additionalProperties: false }), { minItems: 1 })),
+  }],
   compare_runs: ['Compare isolated copies. blocking toggles sync on a singleton. order moves the target to the front of the same batch. inputs gives the reference a separate copy. Two pairs are needed for stable evidence.', {
     uuid: string, factor: Type.Union([Type.Literal('blocking'), Type.Literal('order'), Type.Literal('inputs')]),
     prediction: string, falsifier: string, repeats: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),

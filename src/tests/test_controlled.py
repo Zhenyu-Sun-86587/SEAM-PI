@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,7 +12,7 @@ import pytest
 import torch
 
 from eval.task_config import ensure_task_config
-from workflow.controlled import artifacts
+from workflow.controlled import artifacts, bridge, device
 from workflow.controlled.context import (
     changed_branches,
     collect_knowledge,
@@ -276,15 +277,16 @@ def test_observed_device_requires_a_runtime_index_and_visible_mapping():
     assert _observed_device(SimpleNamespace(current_device=lambda: 1), "3,5") == 5
 
 
-def _cpu_probes(monkeypatch, tmp_path, value, reference, candidate_code):
-    """Run the actual probe helper on CPU with only the external device APIs replaced."""
+def _cpu_kernelbench(monkeypatch, value, reference):
+    indices = []
+
     def inputs(definition, workload, device, seed):
         assert seed == 33 and device == "npu:0"
         return [value.clone()]
 
     class Evaluator:
         def build_baseline(self, definition, workload, device, config):
-            assert config.case_index == 7
+            indices.append(config.case_index)
             x = inputs(definition, workload, device, config.seed)
             api = sys.modules["npu_kernelbench.evaluator.default"]
             return SimpleNamespace(inputs=x, outputs=api._run_reference(definition.reference, x, ["out"]))
@@ -307,8 +309,14 @@ def _cpu_probes(monkeypatch, tmp_path, value, reference, candidate_code):
     monkeypatch.setattr(torch.ops, "load_library", loaded.append)
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "2")
     monkeypatch.setenv("ASCEND_LAUNCH_BLOCKING", "0")
-    definition = SimpleNamespace(name="Alias", reference=reference, outputs={"out": {}})
+    definition = SimpleNamespace(name="Alias", reference=reference, inputs={"x": {}}, outputs={"out": {}})
     solution = SimpleNamespace(get_entry_path=lambda: "main.py", get_entry_symbol=lambda: "run")
+    return definition, solution, loaded, indices
+
+
+def _cpu_probes(monkeypatch, tmp_path, value, reference, candidate_code):
+    """Run the actual probe helper on CPU with only the external device APIs replaced."""
+    definition, solution, loaded, indices = _cpu_kernelbench(monkeypatch, value, reference)
     (tmp_path / "sources").mkdir()
     (tmp_path / "sources/main.py").write_text(candidate_code)
     (tmp_path / "workload.jsonl").write_text('{"uuid":"alias"}\n')
@@ -320,12 +328,118 @@ def _cpu_probes(monkeypatch, tmp_path, value, reference, candidate_code):
     probe(tmp_path, definition, solution, independent=False)
     probe(tmp_path, definition, solution, independent=True)
     assert loaded == [str(library)] * 2
+    assert indices == [7, 7]
     shared, separate = map(json.loads, (tmp_path / "traces.jsonl").read_text().splitlines())
     meta = separate["provenance"]
     assert meta["independent_inputs"] and meta["device"] == 2 and meta["seed"] == 33
     assert meta["library_id"] == "v1:9:12345"
     assert meta["input_fingerprint"] == shared["provenance"]["input_fingerprint"]
     return shared, separate
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_oracle_markers_use_declared_order_and_preserve_unmarked_arguments(named):
+    definition = SimpleNamespace(inputs={"beta": {}, "k": {}, "g": {}, "size": {}})
+    beta = torch.zeros((3, 2, 2), dtype=torch.bfloat16).transpose(0, 1)
+    k, g = torch.zeros(2), torch.ones(2)
+    inputs = {"k": k, "g": g, "beta": beta, "size": 7} if named else (beta, k, g, 7)
+    device._apply_markers(inputs, definition, [
+        {"input": "beta", "value": 0.5, "axis": 1}, {"input": "1", "value": 1},
+        {"input": "g", "value": 0},
+    ])
+    assert beta.tolist() == [[[0.5, 0.5], [1.5, 1.5], [2.5, 2.5]]] * 2
+    assert k.tolist() == [1, 1] and g.tolist() == [0, 0]
+    assert (inputs["size"] if named else inputs[3]) == 7
+
+
+@pytest.mark.parametrize("target", ["missing", "3", "integer", "0"])
+def test_invalid_or_duplicate_marker_is_not_partially_applied(target):
+    inputs = {"x": torch.zeros(2), "integer": torch.ones(2, dtype=torch.int32)}
+    with pytest.raises(ValueError, match="oracle marker"):
+        device._apply_markers(inputs, None, [
+            {"input": "x", "value": 1}, {"input": target, "value": 2},
+        ])
+    assert inputs["x"].tolist() == [0, 0]
+
+
+def test_oracle_trials_mark_both_copies_and_leave_replay_untouched(task, tmp_path, monkeypatch):
+    workspace, _ = task
+    artifacts.save(workspace / "config.json", {"seed": 33})
+    candidate(workspace)
+    (workspace / "sources/main.py").write_text("def run(x): return x + 1")
+    root = tmp_path / "controlled"
+    root.mkdir()
+    artifacts.save(root / "card.json", task_card(*task, ""))
+    version = artifacts.freeze(root, workspace, "t", "", None)["version"]
+    build_dir = root / "builds" / version["id"]
+    build_dir.mkdir(parents=True)
+    artifacts.save(build_dir / "observation.json", {"status": "completed"})
+    (build_dir / "kernel.so").write_bytes(b"test-only")
+    seen, leases = [], []
+
+    def reference(x):
+        seen.append(x.clone())
+        return x.add_(1)
+
+    value = torch.zeros(2, 3)
+    definition, solution, loaded, indices = _cpu_kernelbench(monkeypatch, value, reference)
+    for module, name, model in [("definition", "Definition", definition), ("solution", "Solution", solution)]:
+        validator = SimpleNamespace(model_validate=lambda data, model=model: model)
+        monkeypatch.setitem(sys.modules, "npu_kernelbench.data." + module, SimpleNamespace(**{name: validator}))
+
+    def lease(*args):
+        leases.append(args)
+        return nullcontext(2)
+
+    def process(kb, directory, runtime, action, timeout, overrides):
+        for key, val in overrides.items():
+            monkeypatch.setenv(key, val)
+        monkeypatch.setattr(sys, "argv", ["device.py", action, str(directory), str(timeout)])
+        device.main()
+        return 0, 0.1
+
+    monkeypatch.setattr(bridge, "_lease", lease)
+    monkeypatch.setattr(bridge, "_device_process", process)
+    trial = {"uuids": ["case-8"], "independent": True, "sync": "async"}
+    markers = [{"input": "x", "value": 2, "axis": 1}]
+    marked = {**trial, "markers": markers, "sync": "blocking"}
+    batch = {**trial, "uuids": ["case-8", "case-2"]}
+    invalid = {**trial, "markers": [{"input": "0", "value": 1, "axis": 2}]}
+    args = root, tmp_path, tmp_path, version
+    for bad in [{**batch, "markers": markers}, {**trial, "independent": False},
+                {**trial, "uuids": ["case-8", "case-8"]}, {**trial, "uuids": ["unknown"]},
+                {**trial, "markers": []}, {**trial, "markers": [{"input": "x", "value": True}]},
+                {**trial, "markers": [{"input": "x", "value": float("nan")}]},
+                {**trial, "markers": [{"input": "x", "value": 1, "axis": -1}]}]:
+        with pytest.raises(ValueError):
+            bridge.run_probes(*args, "oracle_probe", {"trials": [trial, bad], "timeout": 10})
+    with pytest.raises(ValueError, match="oracle_probe"):
+        bridge.run_probes(*args, "replay", {"trials": [marked], "timeout": 10})
+    assert not leases
+
+    result = bridge.run_probes(*args, "oracle_probe", {
+        "trials": [marked, invalid, batch], "timeout": 10, "required_device": 2,
+    })
+    assert leases == [("fast", "oracle_probe", 2)]
+    first, failed, plain = result["records"]
+    assert first["kind"] == "oracle_probe" and first["markers"] == markers
+    row = first["rows"][0]
+    assert row["status"] == "PASSED" and row["sync"] == "blocking" and row["device"] == 2
+    assert row["markers"] == markers and "oracle_markers" in row["input_source"]
+    assert row["independent_inputs"] and not row["input_risk"]
+    assert seen[0].tolist() == [[2, 3, 4]] * 2
+    assert row["input_fingerprint"] == _input_fingerprint([seen[0]])
+    error = failed["rows"][0]
+    assert error["status"] == "RUNTIME_ERROR" and error["phase"] == "reference"
+    assert error["markers"] == invalid["markers"] and "axis 2 out of range" in error["log"]
+    assert plain["order"] == batch["uuids"]
+    replay = bridge.run_probes(*args, "replay", {"trials": [trial], "timeout": 10})["records"][0]
+    assert indices == [7, 7, 7, 1, 7] and len(set(loaded)) == 4
+    assert len(seen) == 4 and all(torch.equal(x, value) for x in seen[1:])
+    for normal in [*plain["rows"], *replay["rows"]]:
+        assert normal["status"] == "PASSED" and normal["sync"] == "async"
+        assert normal["input_source"] == "KernelBench.build_baseline" and "markers" not in normal
+        assert normal["input_fingerprint"] == _input_fingerprint([value])
 
 
 def test_device_probe_rechecks_shared_input_pass_on_independent_tensors(monkeypatch, tmp_path):

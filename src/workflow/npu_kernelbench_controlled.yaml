@@ -58,12 +58,18 @@ phases:
     output_as: response
     output_schema:
       type: object
-      required: [algorithm, tiling, precision]
-      properties:
-        algorithm: {type: string, minLength: 1}
-        tiling: {type: string, minLength: 1}
-        precision: {type: string, minLength: 1}
-        symbols: {type: array, items: {type: string}}
+      oneOf:
+        - required: [algorithm, tiling, precision]
+          properties:
+            algorithm: {type: string, minLength: 1}
+            tiling: {type: string, minLength: 1}
+            precision: {type: string, minLength: 1}
+            symbols: {type: array, items: {type: string}}
+        - required: [action, question, criterion]
+          properties:
+            action: {const: consult}
+            question: {type: string, minLength: 1}
+            criterion: {type: string, minLength: 1}
     transitions: {on_success: controlled_review, on_failure: controlled_review}
 
   - id: controlled_develop

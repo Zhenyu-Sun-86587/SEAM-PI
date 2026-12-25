@@ -3,10 +3,36 @@ import { execFile } from 'node:child_process'
 import { createServer } from 'node:http'
 import { test, type TestContext } from 'node:test'
 import { promisify } from 'node:util'
-import { createAssistantMessageEventStream, createFauxCore, normalizeContext } from '@earendil-works/pi-ai'
+import { createAssistantMessageEventStream, createFauxCore, fauxAssistantMessage, normalizeContext } from '@earendil-works/pi-ai'
 import { TaskBudget } from '../src/controlled/budget.js'
 import { controlledPayload, effortField, providerCounter } from '../src/controlled/provider.js'
 import type { Data } from '../src/types.js'
+
+test('one oracle can use the full shared generation budget across long prompts and more than twelve trials', async () => {
+  const budget = new TaskBudget({ tokens: 160000 })
+  const model = createFauxCore({ models: [{ id: 'qwen', contextWindow: 262144, maxTokens: 131072 }] }).getModel()
+  const sent: unknown[] = []
+  const stream = budget.stream('oracle', {
+    model,
+    countPayload: async () => ({ tokens: sent.length ? 200000 : 100000, window: 260000, source: 'fixture' }),
+    streamFn: async (target, _, options) => {
+      const payload = await options!.onPayload!({}, target) as Data
+      sent.push(payload.max_tokens)
+      return createAssistantMessageEventStream()
+    },
+  })
+  budget.beginCommission()
+  await budget.measure('probe', 14, true, new AbortController().signal, async () => {})
+  for (const output of [90000, 55000, 15000]) {
+    await stream(model, normalizeContext({ messages: [] }))
+    const message = fauxAssistantMessage('result')
+    message.usage = { ...message.usage, input: 100000, cacheRead: sent.length > 1 ? 100000 : 0, output }
+    budget.settle(message)
+  }
+  assert.deepEqual(sent, [131072, 60000, 15000])
+  assert.equal(budget.remaining().tokens, 0)
+  assert.equal(budget.remaining().oracleTokens, 0)
+})
 
 for (const replace of [false, true]) {
   test('Controlled chains the payload hook before counting a ' + (replace ? 'replacement' : 'mutation'), async () => {

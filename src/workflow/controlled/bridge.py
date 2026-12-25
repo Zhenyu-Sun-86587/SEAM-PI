@@ -16,6 +16,7 @@ from .artifacts import (
     clean_rebuild, copy_task, freeze, publish, read, rollback, save, version_dir,
 )
 from .context import changed_branches, lookup, select_cases
+from .device import validate_markers
 from .evidence import compile_error, make_record
 
 
@@ -139,7 +140,29 @@ def run_probes(root: Path, kb: Path, runtime: Path, version: dict, kind: str, pa
         if params.get("with_baseline"):
             trials.insert(0, {"uuids": card["order"], "sync": "async"})
     else:
-        trials = params["trials"]
+        trials = params.get("trials")
+    # Check the entire request before reserving a card or starting any trial.
+    if not isinstance(trials, list) or not trials:
+        raise ValueError("expected nonempty probe trials")
+    for trial in trials:
+        keys = trial.get("uuids") if isinstance(trial, dict) else None
+        if (not isinstance(keys, list) or not keys
+                or any(not isinstance(key, str) or key not in card["cases"] for key in keys)
+                or len(set(keys)) != len(keys)):
+            raise ValueError("invalid probe UUIDs")
+        if trial.get("sync") not in ("blocking", "async"):
+            raise ValueError("invalid synchronization mode")
+        if kind == "oracle_probe":
+            if trial.get("independent") is not True:
+                raise ValueError("oracle_probe requires independent inputs")
+            if set(trial) - {"uuids", "sync", "independent", "markers"}:
+                raise ValueError("unknown oracle_probe trial field")
+            if "markers" in trial:
+                validate_markers(trial["markers"])
+                if len(keys) != 1:
+                    raise ValueError("oracle markers require a single UUID")
+        elif "markers" in trial:
+            raise ValueError("input markers are only supported by oracle_probe")
     records = []
     # Some KernelBench versions select input distributions by the original
     # case index. Filtering or reordering diagnostic trials must not change it.
@@ -148,14 +171,6 @@ def run_probes(root: Path, kb: Path, runtime: Path, version: dict, kind: str, pa
     with _lease("fast", kind, params.get("required_device")) as device:
         for trial in trials:
             keys = trial["uuids"]
-            if (
-                not keys
-                or len(set(keys)) != len(keys)
-                or any(key not in card["cases"] for key in keys)
-            ):
-                raise ValueError("invalid probe UUIDs")
-            if trial["sync"] not in {"blocking", "async"}:
-                raise ValueError("invalid synchronization mode")
             trial_kind = (
                 "input_baseline" if kind == "independent" and not trial.get("independent") else kind
             )
@@ -171,6 +186,9 @@ def run_probes(root: Path, kb: Path, runtime: Path, version: dict, kind: str, pa
                 encoding="utf-8",
             )
             action = "independent" if trial.get("independent") else "probe"
+            if trial.get("markers"):
+                save(directory / "markers.json", trial["markers"])
+                action = "oracle_probe"
             code, elapsed = _device_process(kb, directory, runtime, action, params["timeout"], {
                 "ASCEND_RT_VISIBLE_DEVICES": str(device),
                 "ASCEND_LAUNCH_BLOCKING": "1" if trial["sync"] == "blocking" else "0",
@@ -180,6 +198,7 @@ def run_probes(root: Path, kb: Path, runtime: Path, version: dict, kind: str, pa
                 "duration_s": elapsed,
                 "kind": "probe",
                 "device": device,
+                "markers": trial.get("markers"),
                 "status": "completed" if code == 0 else "unsupported" if code == 78 else "failure",
             }
             record = make_record(
@@ -254,6 +273,7 @@ def controlled(request: dict) -> dict:
         "baseline",
         "diagnose",
         "independent",
+        "oracle_probe",
         "compare",
         "replay",
         "regression",

@@ -158,6 +158,8 @@ def read_traces(
                         or evaluation.get("input_mutated")
                     ),
                 }
+                if "markers" in meta:
+                    row["markers"] = meta["markers"]
                 row["missing"] = [
                     k
                     for k in (
@@ -219,6 +221,9 @@ def make_record(root: Path, version: dict, folder: Path, kind: str, expected: li
         "duration_s": feedback.get("duration_s"),
         "input_risk": any(r["input_risk"] for r in rows),
     }
+    if kind == "oracle_probe" and feedback.get("markers"):
+        # Keep the request even when the subprocess failed before writing a trace.
+        observation["markers"] = feedback["markers"]
     stderr = (
         (folder / "stderr.log").read_text(errors="replace")
         if (folder / "stderr.log").is_file()
