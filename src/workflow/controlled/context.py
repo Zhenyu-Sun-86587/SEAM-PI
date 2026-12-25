@@ -17,7 +17,7 @@ from eval.task_config import ensure_task_config
 from scripts import query_kb
 from workflow.operator_benchmark import detect_operator_runtime
 
-from .artifacts import PUBLIC, digest, public_hash, read, regular, save, sha
+from .artifacts import PUBLIC, read, save
 
 _FAMILIES = {
     "bmm": "Matmul", "matmul": "Matmul", "mm": "Matmul", "addmm": "Matmul",
@@ -148,7 +148,7 @@ def task_card(task: Path, definition: dict, constraints: str) -> dict:
     return {
         # JavaScript object keys can reorder numeric-looking UUIDs.
         "name": definition["name"], "definition": definition, "cases": cases, "order": list(cases),
-        "task_sha256": public_hash(task), "constraints": load_operator_constraints(constraints),
+        "constraints": load_operator_constraints(constraints),
         "operations": _operations(definition["reference"]),
         "dtypes": sorted({str(s["dtype"]) for s in inputs if s.get("dtype")}),
         "layouts": sorted({str(s.get("layout") or s.get("format")) for s in inputs
@@ -157,27 +157,11 @@ def task_card(task: Path, definition: dict, constraints: str) -> dict:
     }
 
 
-def _db_stamp(db: Path) -> list[int] | None:
-    if not db.is_file():
-        return None
-    s = db.stat()
-    return [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns]
-
-
-def _knowledge_files(db: Path) -> dict:
-    manifest = db.with_name("manifest.json")
-    return {
-        "manifest_sha256": sha(manifest) if manifest.is_file() else None,
-        "cards_sha256": digest({p.name: sha(p) for p in query_kb.DEFAULT_CARDS_DIR.glob("*.md")}),
-        "query_sha256": sha(Path(query_kb.__file__)),
-    }
-
-
 def pin_index(db: Path) -> dict:
     db = db.resolve()
-    stamp = _db_stamp(db)
+    exists = db.is_file()
     version = None
-    if stamp:
+    if exists:
         try:
             connection = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
             try:
@@ -190,17 +174,13 @@ def pin_index(db: Path) -> dict:
         except sqlite3.Error:
             pass  # The lookup reports the missing table and falls back to cards.
     return {
-        "path": str(db), "stamp": stamp, "sha256": sha(db) if stamp else None,
-        **_knowledge_files(db), "version": version, "cards_version": "Ascend C 8.3.RC1",
+        "path": str(db), "exists": exists, "version": version, "cards_version": "Ascend C 8.3.RC1",
     }
 
 
 def lookup(index: dict, mode: str, query: str, conditions: dict | None = None) -> dict:
     query = query.strip()[:240]
     db = Path(index["path"])
-    if (_db_stamp(db) != index["stamp"] or Path(str(db) + "-wal").exists()
-            or any(index[name] != value for name, value in _knowledge_files(db).items())):
-        raise ValueError("KB index changed during the run; restart with a fixed index")
     functions = {"symbol": query_kb.query_symbol, "example": query_kb.query_example,
                  "search": query_kb.query_search, "error": query_kb.query_error}
     if mode not in functions or not query:
@@ -222,7 +202,6 @@ def lookup(index: dict, mode: str, query: str, conditions: dict | None = None) -
             ]
             answer["card_match"] = False
     answer.update(
-        index_sha256=index["sha256"],
         version=index["version"],
         cards_version=index["cards_version"],
         conditions=conditions or {},
@@ -279,8 +258,6 @@ def prepare(request: dict) -> dict:
         raise ValueError("Controlled task must be the leased workspace")
     if any(p.name not in PUBLIC for p in task.iterdir()):
         raise ValueError("Controlled requires a fresh workspace with only public task inputs")
-    for path in task.iterdir():
-        regular(path)
     ensure_task_config(task)
     definition = execution["scope"]["state"]["phase_0_operator_env_detect"]["definition"]
     card = task_card(task, definition, context.get("OPERATOR_CONSTRAINTS", ""))

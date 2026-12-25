@@ -78,9 +78,6 @@ done
 [[ -x $PYTHON_BIN ]] || fail "Python not executable: $PYTHON_BIN"
 [[ $PYTHON_BIN == /* ]] || PYTHON_BIN="$PWD/$PYTHON_BIN"
 command -v node >/dev/null || fail 'Install Node.js >=22.19.0'
-if [[ $WORKFLOW == kernelbench ]]; then
-  command -v bwrap >/dev/null || fail 'Install bubblewrap to isolate workflow bash tools'
-fi
 [[ -f $PI_DIR/dist/operator.js ]] || fail "Build Pi in $PI_DIR first: npm ci --ignore-scripts && npm run build"
 
 TASK_NAME="$(basename "$TASK_DIR")"

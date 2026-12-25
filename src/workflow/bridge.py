@@ -179,15 +179,6 @@ def builtin(request):
     phase = execution["phase"]
     params = phase.get("params", {})
     operation = phase.get("operation", params.get("operation"))
-    if operation in {
-        "operator_artifact_initialize",
-        "operator_artifact_pack",
-        "operator_kernelbench_eval",
-    }:
-        policy = Path(request["output_dir"]) / "controlled" / "authority.json"
-        if policy.exists():
-            return result({"operation": operation, "packed": False, "operator_passed": False,
-                           "errors": ["Controlled requires the authorized host operation"]}, False)
     task = str(context.get("OPERATOR_TASK_DIR") or "")
     if (
         operation

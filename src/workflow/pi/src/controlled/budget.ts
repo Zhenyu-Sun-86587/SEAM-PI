@@ -2,6 +2,7 @@ import type { AgentOptions } from '@earendil-works/pi-agent-core'
 import { createAssistantMessageEventStream, type AssistantMessage } from '@earendil-works/pi-ai'
 import type { PiModel } from '../pi-agent.js'
 import type { Data } from '../types.js'
+import { controlledPayload } from './provider.js'
 
 export const defaults = {
   tokens: 2_000_000, builds: 40, deviceSeconds: 14_400, wallSeconds: 21_600,
@@ -11,6 +12,7 @@ export const defaults = {
 export type Limits = typeof defaults
 export type Charge = 'compile' | 'probe' | 'full' | 'verify' | 'independent'
 export class Exhausted extends Error {}
+export class AttemptTimeout extends Exhausted {}
 
 interface Pending {
   role: string
@@ -88,7 +90,7 @@ export class TaskBudget {
     try {
       return await run(seconds, AbortSignal.any([signal, deadline]))
     } catch (error) {
-      if (deadline.aborted) throw new Exhausted(`${action} time allocation exhausted`)
+      if (deadline.aborted && !signal.aborted) throw new AttemptTimeout(`${action} time allocation exhausted`)
       throw error
     } finally {
       if (action !== 'compile') this.used.deviceSeconds += (performance.now() - started) / 1000
@@ -128,11 +130,9 @@ export class TaskBudget {
         }
         return await spec.streamFn(model, context, {
           ...options, maxRetries: 0, maxTokens: generation, reasoning: 'xhigh',
-          onPayload: async raw => {
-            const payload = raw as Data
-            payload.chat_template_kwargs = { enable_thinking: true, preserve_thinking: true, reasoning_effort: 'xhigh' }
-            payload.reasoning_effort = 'xhigh'
-            payload.max_tokens = generation
+          onPayload: async (raw, target) => {
+            const replacement = await options?.onPayload?.(raw, target)
+            const payload = controlledPayload(replacement === undefined ? raw : replacement, generation, spec.effortField)
             if (spec.countPayload) {
               const count = await spec.countPayload(payload, options?.signal)
               this.reserve(role, count.tokens, Math.min(window, count.window ?? window), count.source, options?.sessionId)

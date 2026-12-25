@@ -6,12 +6,11 @@ import math
 import re
 from pathlib import Path
 
-from .artifacts import read, save, sha
+from .artifacts import read, save
 from .context import lookup
 
 _ERROR = re.compile(r"\b(?:fatal )?error(?:\s+[A-Z]\d+)?:", re.I)
 _LOCATION = re.compile(r"(?P<file>[^:\s]+\.(?:cpp|cc|cxx|c|h|hpp|asc)):(?P<line>\d+)(?::\d+)?")
-_SHA = re.compile(r"[0-9a-f]{64}")
 
 
 def compile_error(log: str, solution: Path, index: dict) -> dict:
@@ -72,8 +71,8 @@ def compile_error(log: str, solution: Path, index: dict) -> dict:
     return evidence
 
 
-def _hash(value) -> str | None:
-    return value if isinstance(value, str) and _SHA.fullmatch(value) else None
+def _nonempty(value) -> str | None:
+    return value.strip() if isinstance(value, str) and value.strip() else None
 
 
 def _json_safe(value):
@@ -137,10 +136,13 @@ def read_traces(
                     "log": log[:3000],
                     "error_details": details,
                     "correctness": correctness,
-                    "library_sha256": _hash(
-                        meta.get("library_sha256") or meta.get("loaded_library_sha256")
+                    "library_id": _nonempty(
+                        meta.get("library_id")
+                        or meta.get("library_sha256")
+                        or meta.get("loaded_library_sha256")
                     ),
-                    "input_sha256": _hash(meta.get("input_sha256")),
+                    # Legacy full-input hashes cannot be compared with sampled fingerprints.
+                    "input_fingerprint": _nonempty(meta.get("input_fingerprint")),
                     "input_source": origin if isinstance(origin, str) and origin.strip() else None,
                     "seed": meta["seed"] if type(meta.get("seed")) is int else None,
                     "device": (
@@ -159,8 +161,8 @@ def read_traces(
                 row["missing"] = [
                     k
                     for k in (
-                        "library_sha256",
-                        "input_sha256",
+                        "library_id",
+                        "input_fingerprint",
                         "input_source",
                         "seed",
                         "device",
@@ -200,9 +202,7 @@ def make_record(root: Path, version: dict, folder: Path, kind: str, expected: li
         "kind": kind,
         "run_id": version["run_id"],
         "version_id": version["id"],
-        "source_sha256": version["source_sha256"],
-        "candidate_sha256": sha(folder / "solution.json"),
-        "task_sha256": card["task_sha256"],
+        "candidate_sha256": version["candidate_sha256"],
         "mode": feedback.get("kind"),
         "status": feedback.get("status"),
         "exit_code": feedback.get("exit_code"),
@@ -217,11 +217,6 @@ def make_record(root: Path, version: dict, folder: Path, kind: str, expected: li
         "artifacts": artifacts,
         "selection": selection,
         "duration_s": feedback.get("duration_s"),
-        "artifact_sha256": {
-            name: sha(Path(value))
-            for name, value in artifacts.items()
-            if name in {"solution", "feedback.json", "traces"} and Path(value).is_file()
-        },
         "input_risk": any(r["input_risk"] for r in rows),
     }
     stderr = (

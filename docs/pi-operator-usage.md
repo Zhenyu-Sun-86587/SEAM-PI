@@ -33,11 +33,11 @@ bash src/workflow/run_operator.sh /path/to/level1/GELU /path/to/npu-kernelbench 
   --base-url http://127.0.0.1:8002/v1 --api-key-env LOCAL_QWEN_KEY
 ```
 
-工作流需要 bubblewrap（`bwrap`），本地回环接口可省略密钥。启动器拒绝覆盖已有工作区。`run-root/<runId>/state.json` 记录阶段、终态、工作流包和角色会话；`evaluations/iteration-*/eval-*/` 保存各轮评测和候选快照。批量入口 `src/workflow/run_operator_levels.sh` 也读取 `SEAM_PROVIDER`、`SEAM_MODEL`、`SEAM_BASE_URL`、`SEAM_API_KEY_ENV` 和 `SEAM_PYTHON`。
+本地回环接口可省略密钥。启动器拒绝覆盖已有工作区。`run-root/<runId>/state.json` 记录阶段、终态、工作流包和角色会话；`evaluations/iteration-*/eval-*/` 保存各轮评测和候选快照。批量入口 `src/workflow/run_operator_levels.sh` 也读取 `SEAM_PROVIDER`、`SEAM_MODEL`、`SEAM_BASE_URL`、`SEAM_API_KEY_ENV` 和 `SEAM_PYTHON`。
 
 ### Controlled 单题开发
 
-在上述工作流命令中增加 `--workflow controlled`，并使用新的输出目录。主开发和先知共用同一模型，服务需支持 `/tokenize`。该模式只复制公开任务输入，使用受限工具，无需 bubblewrap。宿主核对两次独立全测的 UUID 和完整哈希后才发布 `workspace/solution.json`。启动示例、预算、暂停与无卡回归见 [Controlled 说明](controlled-operator.md)。
+在上述工作流命令中增加 `--workflow controlled`，并使用新的输出目录。主开发和先知共用同一模型，服务需通过 `/tokenize` 或 `/v1/chat/completions/render` 提供完整对话计数。该模式只复制公开任务输入，角色工具不提供 Bash。宿主核对同一候选的两次独立全测、回归用例和必要的独立输入复验后才发布 `workspace/solution.json`。启动示例、预算、暂停与无卡回归见 [Controlled 说明](controlled-operator.md)。
 
 ### 自主版：一个 Pi 会话迭代
 
@@ -55,7 +55,7 @@ bash src/autonomous/run_operator_agent.sh /path/to/level1/GELU /path/to/npu-kern
 
 ## 工具与会话
 
-- [operator.ts](../src/workflow/pi/src/operator.ts) 为各角色指定工具。工作流角色的本地 `bash` 使用 bubblewrap，工作区可写，`/tmp` 为临时空间。容器配置将 `bash` 发往容器。读工具可访问宿主可读的路径，工具列表不提供完整安全隔离。
+- [operator.ts](../src/workflow/pi/src/operator.ts) 为各角色指定工具。Workflow 和自主版的本地 `bash` 从任务工作区启动，直接执行宿主机的 `bash -c`。命令和原生文件工具使用当前用户的文件权限，工作区是默认目录。配置容器后，Workflow 将 `bash` 命令发往容器。
 - [agent.ts](../src/autonomous/pi/src/agent.ts) 每次启动自主开发进程都创建新会话，续跑时从工作区文件恢复进度。
 - 查询子 Agent、独立诊断和分流只使用 `read`、`find` 和 `grep` 中获准的工具。Python 负责设备探测、评测和报告写入；无模型或输出无效时，诊断和分流保留确定性结果。
 - 嵌入时可从包入口 `@seam/pi-workflow` 导入 `SeamController` 和 `createWorkflowTool`。`seam_workflow` 支持 `run`、`status`、`wait`、`cancel`、`restore_chat`、`close_chat`。只给外层调用者注册此工具。恢复聊天不会重跑阶段，关闭时调用 `controller.dispose()`。

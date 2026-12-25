@@ -11,6 +11,7 @@
     "build": "tsc -p agent-core && tsc && node scripts/build-compiled-runtime.mjs",
     "pretest": "npm run build",
     "audit": "tsx scripts/audit-workflows.ts",
+    "check:controlled-model": "tsx scripts/check-controlled-model.ts",
     "compile:workflow": "tsx scripts/compile-workflow.ts",
     "typecheck": "tsc -p agent-core && tsc --noEmit && tsc -p tsconfig.tests.json",
     "test": "tsx --test tests/*.test.ts"

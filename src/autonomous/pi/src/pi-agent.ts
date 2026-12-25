@@ -1,5 +1,4 @@
-import { access, lstat, mkdir, readFile, writeFile } from 'node:fs/promises'
-import { dirname, resolve, sep } from 'node:path'
+import { resolve } from 'node:path'
 import { Agent, type AgentOptions, type AgentTool, type AgentState } from '@earendil-works/pi-agent-core'
 import { contentText, type Model } from '@earendil-works/pi-ai'
 import { streamSimple } from '@earendil-works/pi-ai/api/openai-completions'
@@ -47,29 +46,12 @@ function bashTool(workspace: string, defaultTimeoutMs: number, maxTimeoutMs: num
   } satisfies AgentTool<typeof parameters>
 }
 
-function workspaceWrites(workspace: string) {
-  async function check(path: string): Promise<void> {
-    if (path === workspace) return
-    if (!path.startsWith(workspace + sep)) throw new Error('Write outside the task workspace')
-    await check(dirname(path))
-    try {
-      const stat = await lstat(path)
-      if (stat.isSymbolicLink() || (stat.isFile() && stat.nlink > 1)) throw new Error('Cannot write through a linked path')
-    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
-  }
-  return {
-    async mkdir(path: string) { await check(path); await mkdir(path, { recursive: true }) },
-    async writeFile(path: string, content: string) { await check(path); await writeFile(path, content) },
-  }
-}
-
 export function createPiAgent(model: PiModel, workspace: string, operator?: {
   session: SessionManager; timeoutMs: number; maxTimeoutMs: number
 }): Agent {
   const session = operator?.session
   const tools: AgentState['tools'] = [createReadTool(workspace), createFindTool(workspace), createGrepTool(workspace)]
   if (operator) {
-    const operations = workspaceWrites(workspace)
     const parameters = Type.Object({ prompt: Type.String({ minLength: 1 }) })
     const subagent = {
       name: 'subagent', label: 'Lookup', description: 'Ask a separate read-only agent to investigate one question in this workspace. It receives only your prompt.', parameters,
@@ -80,8 +62,8 @@ export function createPiAgent(model: PiModel, workspace: string, operator?: {
       },
     } satisfies AgentTool<typeof parameters>
     tools.push(
-      createWriteTool(workspace, { operations }),
-      createEditTool(workspace, { operations: { access, readFile, writeFile: operations.writeFile } }),
+      createWriteTool(workspace),
+      createEditTool(workspace),
       bashTool(workspace, operator.timeoutMs, operator.maxTimeoutMs),
       subagent,
     )

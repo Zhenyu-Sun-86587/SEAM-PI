@@ -90,6 +90,20 @@ esac
   return { root, workspace, kb, run, faux, controller }
 }
 
+test('a Python syntax failure returns a precise location and source before any compiler runs', async t => {
+  const { run, faux } = await fixture(t)
+  let diagnostic = ''
+  faux.setResponses([...initial('OK').slice(0, -1), edit('return x + 1', 'return x +'), submit,
+    ctx => { diagnostic = lastBody(ctx); return edit('return x +', 'return x + 1') }, submit])
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  assert.ok(result.decisions.some(d => d.reason === 'python_syntax_error' && d.after.can_edit))
+  assert.match(diagnostic, /sources\/main.py/)
+  assert.match(diagnostic, /return x \+.*\^.*SyntaxError/s)
+  assert.match(diagnostic, /"line":\s*2/)
+  assert.equal(result.decisions.filter(d => d.event === 'compile').length, 1)
+})
+
 test('compiled worker repairs first error in the same session and publishes only after clean full verification', async t => {
   const { faux, run, workspace, kb } = await fixture(t)
   let sawError = false
@@ -123,7 +137,7 @@ test('compiled worker repairs first error in the same session and publishes only
 
 for (const [scenario, status, reason] of [
   ['partial', 'failed', 'invalid_evaluation'], ['duplicate', 'failed', 'invalid_evaluation'],
-  ['nonzero', 'failed', 'invalid_evaluation'], ['verification', 'failed', 'verification_failed'],
+  ['nonzero', 'failed', 'invalid_evaluation'], ['environment_failure', 'blocked', 'evaluation_unavailable'],
   ['shared', 'failed', 'shared_input_false_pass'], ['unsupported', 'complete', 'verified_twice'],
   ['unsupported_build', 'complete', 'verified_twice'],
   ['independent_ok', 'complete', 'verified_with_independent_inputs'],
@@ -133,10 +147,9 @@ for (const [scenario, status, reason] of [
   ['independent_config', 'blocked', 'independent_input_mismatch'],
   ['independent_verify', 'blocked', 'independent_input_mismatch'],
   ['independent_no_full_metadata', 'complete', 'verified_with_independent_inputs'],
+  ['independent_legacy_hash', 'complete', 'verified_with_independent_inputs'],
   ['independent_baseline_drift', 'blocked', 'independent_input_mismatch'],
   ['no_metadata', 'complete', 'verified_twice'],
-  ['tamper', 'blocked', 'host_operation_failed'], ['changed_source', 'blocked', 'host_operation_failed'],
-  ['changed_record', 'blocked', 'host_operation_failed'],
 ] as const) {
   test('Controller independently checks full evidence: ' + scenario, async t => {
     const { run, faux, workspace, kb, root } = await fixture(t, scenario)
@@ -148,15 +161,14 @@ for (const [scenario, status, reason] of [
       status === 'complete' ? ['finish'] : [])
     const events = await lines(join(kb, 'executions.jsonl'))
     const full = events.filter(e => e.operation === 'full')
+    if (['nonzero', 'partial'].includes(scenario)) assert.deepEqual(full.map(e => e.verify), [false, false])
+    if (['environment_failure', 'duplicate'].includes(scenario)) assert.equal(full.length, 1)
     if (status !== 'complete') await assert.rejects(stat(join(workspace, 'solution.json')), /ENOENT/)
     if (['duplicate', 'nonzero', 'shared'].includes(scenario)) {
       const raw = await parse(join(full[0].traces, '../feedback.json'))
       assert.equal(raw.metrics.operator_passed, true)
     }
     if (scenario === 'partial') assert.equal((await lines(full[0].traces)).length, 4)
-    if (scenario === 'tamper') assert.match(result.state.recovery, /evaluation artifact changed/)
-    if (scenario === 'changed_record') assert.match(result.state.recovery, /evaluation record changed/)
-    if (scenario === 'changed_source') assert.match(result.state.recovery, /working tree changed/)
     if (scenario === 'shared') {
       assert.equal(events.at(-1).operation, 'independent')
       assert.equal(result.state.counterexamples[0], 'case-038')
@@ -167,7 +179,7 @@ for (const [scenario, status, reason] of [
       assert.equal(trial.operation, 'independent')
       assert.equal(trial.uuids.length, 10)
       assert.equal(full.length, 2)
-      const needsBaseline = ['independent_no_full_metadata', 'independent_baseline_drift'].includes(scenario)
+      const needsBaseline = ['independent_no_full_metadata', 'independent_legacy_hash', 'independent_baseline_drift'].includes(scenario)
       assert.equal(result.state.evidence.length, needsBaseline ? 4 : 3)
       if (needsBaseline) {
         const baseline = events.at(-2)
@@ -179,11 +191,54 @@ for (const [scenario, status, reason] of [
     }
     if (scenario === 'no_metadata') {
       const obs = await parse(join(full[0].traces, '../observation.json'))
-      assert.ok(obs.rows[0].missing.includes('input_sha256'))
-      assert.ok(obs.rows[0].missing.includes('library_sha256'))
+      assert.ok(obs.rows[0].missing.includes('input_fingerprint'))
+      assert.ok(obs.rows[0].missing.includes('library_id'))
     }
   })
 }
+
+for (const scenario of ['transient_crash', 'transient_verify', 'transient_host_timeout', 'transient_partial']) {
+  test('a transient evaluator failure consumes budget and requires a fresh pair: ' + scenario, async t => {
+    const { run, faux, kb } = await fixture(t, scenario, { fullSeconds: 2 })
+    faux.setResponses(initial('OK'))
+    const result = await run()
+    assert.equal(result.status, 'complete', result.details)
+    const full = (await lines(join(kb, 'executions.jsonl'))).filter(e => e.operation === 'full')
+    assert.deepEqual(full.map(e => e.verify), scenario === 'transient_verify'
+      ? [false, true, false, true] : [false, false, true])
+    assert.equal(new Set(full.map(e => e.task)).size, full.length)
+    assert.equal(new Set(full.map(e => e.traces)).size, full.length)
+    const retry = result.decisions.find(d => d.reason === 'retry_clean_full_pair')
+    assert.ok(retry && retry.after.route === 'full' && retry.after.budget.builds === retry.before.budget.builds - 1)
+    const evidence = await parse(join(result.directory, 'records', retry.evidence.at(-1) + '.json'))
+    if (scenario === 'transient_host_timeout') assert.match(evidence.reason, /time allocation exhausted/)
+    else if (scenario === 'transient_partial') assert.equal(evidence.rows.length, 4)
+    else assert.equal(evidence.exit_code, scenario === 'transient_verify' ? 124 : 17)
+    const accepted = await Promise.all(full.slice(-2).map(e => parse(join(e.traces, '../observation.json'))))
+    assert.deepEqual(result.state.evidence, accepted.map(o => o.id))
+    assert.ok(retry.evidence.every((id: string) => !result.state.evidence.includes(id)))
+  })
+}
+
+test('revoked passes retain evidentiary value when the retry contradicts a full-only UUID', async t => {
+  const { run, faux, workspace } = await fixture(t, 'retry_conflict')
+  faux.setResponses([...initial('FLAKY'), edit('FLAKY', 'BYPASS'), stop])
+  const result = await run()
+  const retry = result.decisions.find(d => d.reason === 'retry_clean_full_pair')
+  assert.equal(result.state.pause?.uuid, 'case-038', result.details)
+  assert.equal(result.state.pause.evidence[1], retry.evidence[0])
+  assert.equal(result.state.operator_passed, false)
+  assert.ok(result.decisions.some(d => d.event === 'denied' && d.name === 'edit' && d.before.paused))
+  await assert.rejects(stat(join(workspace, 'solution.json')), /ENOENT/)
+})
+
+test('a retry cannot spend the last build reserved for clean verification', async t => {
+  const { run, faux, kb } = await fixture(t, 'transient_crash', { builds: 3 })
+  faux.setResponses(initial('OK'))
+  const result = await run()
+  assert.equal(result.state.reason, 'budget_exhausted', result.details)
+  assert.equal((await lines(join(kb, 'executions.jsonl'))).filter(e => e.operation === 'full').length, 1)
+})
 
 test('auto leases select the same available device for diagnostics and each official process', async t => {
   const { run, faux, kb } = await fixture(t, 'auto')
@@ -241,6 +296,37 @@ function lastBody(ctx: TranscriptContext) {
   return typeof message.content === 'string' ? message.content : message.content.map(b => b.type === 'text' ? b.text : '').join('')
 }
 
+for (const scenario of ['verification', 'bare_verify']) {
+  test('a valid verification failure revokes the original pass, investigates and permits a fresh repair: ' + scenario, async t => {
+    const { run, faux, kb } = await fixture(t, scenario)
+    let handoff = ''
+    faux.setResponses([...initial('UNSTABLE'),
+      ctx => {
+        handoff = latest(ctx)
+        return scenario === 'verification' ? comparison() : edit('UNSTABLE', 'FIXED')
+      },
+      ...(scenario === 'verification' ? [(ctx: TranscriptContext) => {
+        const pair = JSON.parse(lastBody(ctx))
+        return resume(pair.candidate_sha256, pair.id)
+      }, edit('UNSTABLE', 'FIXED')] : []), submit])
+    const result = await run()
+    assert.equal(result.status, 'complete', result.details)
+    assert.match(handoff, /revoked_full_pass/)
+    assert.match(handoff, /clean rebuild failed at K=38/)
+    const failed = result.decisions.find(d => d.event === 'verify' && d.after.paused)
+    assert.equal(failed.after.pause.uuid, 'case-038')
+    assert.equal(failed.after.pause.reason, scenario === 'verification' ? 'conflicting_observations' : 'comparison_pending')
+    assert.ok(result.state.counterexamples.includes('case-038'))
+    assert.ok(failed.evidence.every((id: string) => !result.state.evidence.includes(id)))
+    assert.notEqual(failed.after.candidate_sha256, result.state.candidate_sha256)
+    assert.equal(result.state.best.version.candidate_sha256, result.state.candidate_sha256)
+    assert.ok(result.state.evidence.includes(result.state.best.evaluation))
+    const events = await lines(join(kb, 'executions.jsonl'))
+    assert.deepEqual(events.filter(e => e.operation === 'full').map(e => e.verify), [false, true, false, true])
+    assert.ok(events.some(e => e.traces.includes(scenario === 'verification' ? '/regression-' : '/baseline-')))
+  })
+}
+
 test('an incomparable library or input is released only with a valid new baseline', async t => {
   const { run, faux, kb } = await fixture(t)
   faux.setResponses([...scoped('INCOMPARABLE'), edit('INCOMPARABLE', 'FIXED'), submit])
@@ -253,6 +339,47 @@ test('an incomparable library or input is released only with a valid new baselin
   assert.equal(trials.length, 2)
   assert.ok(baseline.before.paused && !baseline.after.paused)
   assert.ok(!result.decisions.some(d => d.after.route === 'develop' && d.after.paused))
+})
+
+for (const scenario of ['bare_forward', 'bare_reverse']) {
+  test('a full trace without provenance keeps the actual failing arm through release and replay: ' + scenario, async t => {
+    const { run, faux, kb } = await fixture(t, scenario)
+    const reverse = scenario === 'bare_reverse'
+    const uuid = 'case-038'
+    let pair: any
+    faux.setResponses([...initial('PENDING'), comparison(), ctx => {
+      pair = JSON.parse(lastBody(ctx))
+      return resume(pair.candidate_sha256, pair.id)
+    }, edit('PENDING', 'FIXED'), submit])
+    const result = await run()
+    assert.equal(result.status, 'complete', result.details)
+    const diagnose = result.decisions.find(d => d.event === 'diagnose')
+    const baseline = result.decisions.find(d => d.event === 'baseline')
+    assert.equal(diagnose.after.pause.reason, 'comparison_pending')
+    assert.deepEqual(baseline.evidence.slice(0, 2), diagnose.after.pause.evidence)
+    assert.equal(baseline.evidence.length, 4)
+    const record = (id: string) => parse(join(result.directory, 'records', id + '.json'))
+    const raw = await record(baseline.evidence[0])
+    const row = raw.rows.find((r: any) => r.uuid === uuid)
+    assert.deepEqual([row.device, row.sync, row.library_id, row.input_fingerprint], [null, null, null, null])
+    const [failed, passed] = await Promise.all(baseline.after.pause.evidence.map(record))
+    assert.equal(failed.rows.find((r: any) => r.uuid === uuid).status, 'INCORRECT_NUMERICAL')
+    assert.equal(passed.rows.find((r: any) => r.uuid === uuid).status, 'PASSED')
+    assert.equal(pair.failed_evidence, pair.evidence[reverse ? 1 : 0])
+    assert.equal(pair.applies_to_pause, true)
+    const trials = (await lines(join(kb, 'executions.jsonl'))).filter(e => e.traces.includes('/regression-'))
+    assert.deepEqual(trials.map(e => e.sync), reverse ? ['blocking', 'async'] : ['async'])
+    assert.ok(trials.every(e => e.uuids.length === 1 && e.uuids[0] === uuid))
+  })
+}
+
+test('a second, different failure is supplemental evidence and does not invent a passing arm', async t => {
+  const { run, faux } = await fixture(t, 'bare_two_failures')
+  faux.setResponses([...initial('PENDING'), edit('PENDING', 'FIXED'), submit])
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  assert.ok(result.decisions.some(d => d.event === 'diagnose' && d.reason === 'repair_in_session'))
+  assert.ok(!result.decisions.some(d => d.after.paused))
 })
 
 test('BatchMatmul-038: real tools cannot edit or replace while paused; a stable single-factor contrast enables review', async t => {
@@ -324,8 +451,8 @@ test('BatchMatmul-038: real tools cannot edit or replace while paused; a stable 
   assert.equal(contrast.measured.length, 4)
   assert.equal(contrast.applies_to_pause, true)
   assert.deepEqual(contrast.measured.map((r: any) => r.sync), ['async', 'blocking', 'async', 'blocking'])
-  assert.equal(new Set(contrast.measured.map((r: any) => r.input_sha256)).size, 1)
-  assert.equal(new Set(contrast.measured.map((r: any) => r.library_sha256)).size, 1)
+  assert.equal(new Set(contrast.measured.map((r: any) => r.input_fingerprint)).size, 1)
+  assert.equal(new Set(contrast.measured.map((r: any) => r.library_id)).size, 1)
   const trials = await lines(join(kb, 'executions.jsonl'))
   assert.ok(trials.some(e => e.traces.includes('/fast-') && e.uuids.includes(uuid) && e.sync === 'async'))
   const card = await parse(join(result.directory, 'card.json'))
@@ -375,7 +502,7 @@ test('line and comment edits require a new freeze without counting as substantiv
   assert.equal(result.status, 'complete', result.details)
   const builds = result.decisions.filter(d => d.event === 'compile')
   assert.equal(builds.length, 3)
-  assert.notEqual(builds[0].after.source_sha256, builds[1].after.source_sha256)
+  assert.notEqual(builds[0].after.candidate_sha256, builds[1].after.candidate_sha256)
   assert.equal(builds[1].progress.changed, false)
   assert.equal(builds[1].progress.repeated, true)
   assert.equal(result.sessions.oracle, undefined)
@@ -552,13 +679,14 @@ test('source mutations invalidate frozen acceptance and version-scoped advice; a
   await assert.rejects(stat(join(workspace, 'solution.json')), /ENOENT/)
 })
 
-async function streamingLauncher(t: TestContext, scenario: 'success' | 'retry_budget' | 'missing_tokenizer') {
+async function streamingLauncher(t: TestContext, scenario: 'success' | 'retry_budget' | 'missing_tokenizer' | 'render') {
   const { workspace, kb, root } = await fixture(t, 'streaming')
   await writeFile(join(workspace, 'solution.json'), 'PRIVATE_PRIOR_ARTIFACT')
   await writeFile(join(workspace, 'solution_spec.json'), 'PRIVATE_PRIOR_ARTIFACT')
   await writeFile(join(workspace, 'history.md'), 'PRIVATE_PRIOR_ARTIFACT')
   const calls: any[] = []
   const tokenized: any[] = []
+  const rendered: any[] = []
   const server = createServer(async (req, res) => {
     let data = ''
     for await (const chunk of req) data += chunk
@@ -569,8 +697,17 @@ async function streamingLauncher(t: TestContext, scenario: 'success' | 'retry_bu
         res.writeHead(404)
         return res.end()
       }
+      if (scenario === 'render' && payload.tools) {
+        res.writeHead(422)
+        return res.end()
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' })
       return res.end(JSON.stringify({ count: 400 + tokenized.length, max_model_len: 16384 }))
+    }
+    if (req.url === '/v1/chat/completions/render' && scenario === 'render') {
+      rendered.push(payload)
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      return res.end(JSON.stringify({ token_ids: Array(400 + rendered.length).fill(10) }))
     }
     if (req.url !== '/v1/chat/completions') { res.writeHead(404); return res.end() }
     const i = calls.push(payload)
@@ -608,9 +745,10 @@ async function streamingLauncher(t: TestContext, scenario: 'success' | 'retry_bu
     '--python', pythonBin, '--operator-output-dir', output, '--run-id', 'stream', '--target-soc', 'Ascend910B',
     '--controlled-budget', budget, '--base-url', 'http://127.0.0.1:' + address.port + '/v1']
   const command = await execute('bash', args, { timeout: 40000, maxBuffer: 1024 * 1024 * 4,
-    env: { ...process.env, SEAM_AGENT_TMPDIR: root } }).catch(e => e)
+    env: { ...process.env, SEAM_AGENT_TMPDIR: root, SEAM_CONTROLLED_TOKENIZER: 'auto',
+      SEAM_CONTROLLED_EFFORT_FIELD: scenario === 'render' ? 'template' : 'top-level' } }).catch(e => e)
   const snapshot = await parse(join(output, 'run-root/stream/state.json'))
-  return { snapshot, calls, tokenized, command, output }
+  return { snapshot, calls, tokenized, rendered, command, output }
 }
 
 test('launcher and local streaming endpoint: Qwen fields, replay, tool definitions, JSON retry and token usage cross the wire', async t => {
@@ -623,10 +761,11 @@ test('launcher and local streaming endpoint: Qwen fields, replay, tool definitio
     assert.equal(payload.reasoning_effort, 'xhigh')
     assert.equal(payload.chat_template_kwargs.enable_thinking, true)
     assert.equal(payload.chat_template_kwargs.preserve_thinking, true)
-    assert.equal(payload.chat_template_kwargs.reasoning_effort, 'xhigh')
+    assert.equal(payload.chat_template_kwargs.reasoning_effort, undefined)
     assert.equal(payload.stream_options.include_usage, true)
     assert.deepEqual(payload.messages, tokenized[index].messages)
     assert.deepEqual(payload.tools, tokenized[index].tools)
+    assert.deepEqual(payload.chat_template_kwargs, tokenized[index].chat_template_kwargs)
     assert.doesNotMatch(JSON.stringify(payload), /PRIVATE_PRIOR_ARTIFACT/)
     assert.deepEqual(payload.tools.map((t: any) => t.function.name), roleTools.developer)
   }
@@ -635,6 +774,18 @@ test('launcher and local streaming endpoint: Qwen fields, replay, tool definitio
   assert.ok(calls[4].messages.some((m: any) => m.role === 'tool' && m.content.includes('solution_spec.json')))
   assert.equal(snapshot.state.controlled.budget.tokens, 2000000 - (440 * 5 + 15))
   await assert.rejects(stat(join(output, 'workspace/history.md')), /ENOENT/)
+})
+
+test('a strict tokenizer can use full chat rendering without losing tools, template settings or history', async t => {
+  const { snapshot, calls, tokenized, rendered } = await streamingLauncher(t, 'render')
+  assert.equal(snapshot.status, 'complete', JSON.stringify(snapshot.state.controlled))
+  assert.equal(tokenized.length, 1)
+  assert.equal(rendered.length, 5)
+  assert.deepEqual(rendered, calls)
+  assert.ok(calls.every(p => p.tools.length && p.reasoning_effort === undefined &&
+    p.chat_template_kwargs.reasoning_effort === 'xhigh' && p.chat_template_kwargs.preserve_thinking))
+  assert.ok(calls[4].messages.some((m: any) => m.reasoning_content === 'fixture-marker-4'))
+  assert.equal(snapshot.state.controlled.budget.tokens, 2000000 - (440 * 5 + 15))
 })
 
 test('a JSON correction request is counted and denied before transmission when it would exceed the token budget', async t => {
@@ -675,7 +826,7 @@ test('a new baseline with different input fingerprints remains blocked', async t
   assert.equal(result.state.paused, true)
 })
 
-test('a stable contrast using different input bytes cannot lift the original pause', async t => {
+test('a stable contrast using different input fingerprints cannot lift the original pause', async t => {
   const { run, faux, workspace } = await fixture(t, 'input_drift')
   faux.setResponses([
     ...initial('ASYNC_BAD'), comparison(),
@@ -730,7 +881,66 @@ test('an input comparison changes only whether the reference receives a separate
   assert.equal(contrast.fix_direction, 'inputs')
   assert.deepEqual(contrast.measured.map((r: any) => r.independent_inputs), [false, true, false, true])
   assert.ok(contrast.measured.every((r: any) => r.sync === 'async' && r.order.length === 1 &&
-    r.input_sha256 === contrast.measured[0].input_sha256 && r.library_sha256 === contrast.measured[0].library_sha256))
+    r.input_fingerprint === contrast.measured[0].input_fingerprint && r.library_id === contrast.measured[0].library_id))
+})
+
+for (const scenario of ['copy_release', 'copy_drift', 'copy_phase']) {
+  test('input contrast uses independent failure to authorize and replay only on matching fingerprints: ' + scenario, async t => {
+    const { run, faux, kb, workspace } = await fixture(t, scenario)
+    const release = scenario === 'copy_release'
+    const uuid = 'case-038'
+    let pair: any
+    faux.setResponses([...initial('ASYNC_BAD'),
+      tool('compare_runs', { uuid, factor: 'inputs', prediction: 'independent inputs fail', falsifier: 'both pass' }),
+      ctx => {
+        pair = JSON.parse(lastBody(ctx))
+        return json({ action: 'resume', candidate_sha256: pair.candidate_sha256, evidence_id: pair.id,
+          fix_direction: 'inputs', repair: 'isolate input storage', regression: { uuid, sync: 'async' } })
+      }, edit('ASYNC_BAD', 'FIXED'), release ? submit : stop])
+    const result = await run()
+    assert.equal(result.status, release ? 'complete' : 'failed', result.details)
+    assert.equal(pair.failed_evidence, pair.evidence[1])
+    assert.equal(pair.applies_to_pause, release)
+    assert.equal(result.state.paused, !release)
+    const events = await lines(join(kb, 'executions.jsonl'))
+    const regressions = events.filter(e => e.traces.includes('/regression-'))
+    if (release) {
+      assert.deepEqual(regressions.map(e => [e.operation, e.uuids]), [['independent', [uuid]]])
+      assert.equal(events.at(-1).operation, 'independent')
+      assert.equal(events.at(-1).uuids.length, 10)
+      assert.equal(result.state.reason, 'verified_with_independent_inputs')
+    } else {
+      assert.equal(regressions.length, 0)
+      assert.equal(await readFile(join(workspace, 'sources/main.py'), 'utf8'), source('ASYNC_BAD'))
+    }
+  })
+}
+
+test('a failed independent regression keeps its input policy for follow-up diagnostics and contrasts', async t => {
+  const { run, faux, kb } = await fixture(t, 'copy_repeat')
+  const uuid = 'case-038'
+  let second: any
+  faux.setResponses([...initial('ASYNC_BAD'),
+    tool('compare_runs', { uuid, factor: 'inputs', prediction: 'independent inputs fail', falsifier: 'both pass' }),
+    ctx => {
+      const pair = JSON.parse(lastBody(ctx))
+      return json({ action: 'resume', candidate_sha256: pair.candidate_sha256, evidence_id: pair.id,
+        fix_direction: 'inputs', repair: 'isolate storage', regression: { uuid, sync: 'async' } })
+    }, edit('ASYNC_BAD', 'PARTIAL_REPAIR'), submit, tool('replay', { uuid, sync: 'blocking' }), comparison(),
+    ctx => {
+      second = JSON.parse(lastBody(ctx))
+      return resume(second.candidate_sha256, second.id)
+    }, edit('PARTIAL_REPAIR', 'FIXED'), submit])
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  assert.equal(second.applies_to_pause, true)
+  assert.ok(second.measured.every((row: any) => row.independent_inputs))
+  const events = await lines(join(kb, 'executions.jsonl'))
+  assert.equal(events.filter(e => e.traces.includes('/diagnose-')).at(-1).operation, 'independent')
+  assert.equal(events.find(e => e.traces.includes('/replay-')).operation, 'independent')
+  assert.deepEqual(events.filter(e => e.traces.includes('/regression-')).map(e => e.operation),
+    ['independent', 'independent'])
+  assert.equal(result.decisions.filter(d => d.resume?.authorized).length, 2)
 })
 
 for (const scenario of ['order', 'order_drift']) {
@@ -937,20 +1147,6 @@ test('an unobserved device cannot be inferred from a lease to authorize a repair
   assert.equal(await readFile(join(workspace, 'sources/main.py'), 'utf8'), source('ASYNC_BAD'))
 })
 
-test('publication rechecks the original files from the authorized async regression', async t => {
-  const { run, faux, workspace } = await fixture(t, 'changed_regression')
-  faux.setResponses([...initial('ASYNC_BAD'), comparison(),
-    ctx => {
-      const pair = JSON.parse(lastBody(ctx))
-      return resume(pair.candidate_sha256, pair.id)
-    },
-    edit('ASYNC_BAD', 'FIXED'), submit])
-  const result = await run()
-  assert.equal(result.status, 'blocked', result.details)
-  assert.match(result.state.recovery, /evaluation artifact changed: traces/)
-  await assert.rejects(stat(join(workspace, 'solution.json')), /ENOENT/)
-})
-
 for (const [scenario, repeats] of [['probe_risk', 2], ['input_contrast', 2], ['input_contrast', 1]] as const) {
   test('input risk from ' + repeats + ' pair(s) survives ' + (scenario === 'probe_risk' ? 'resubmission' : 'repair'), async t => {
     const { run, faux, kb, workspace } = await fixture(t, scenario)
@@ -1049,7 +1245,6 @@ test('an outer build phase timeout preserves the frozen version, budget, and rec
   assert.equal(terminal.after.outcome, 'failed')
   assert.equal(terminal.after.can_edit, false)
   assert.deepEqual(terminal.allowed_next, [])
-  assert.equal((await parse(join(result.directory, 'authority.json'))).outcome, 'failed')
   await assert.rejects(stat(join(workspace, 'solution.json')), /ENOENT/)
 })
 

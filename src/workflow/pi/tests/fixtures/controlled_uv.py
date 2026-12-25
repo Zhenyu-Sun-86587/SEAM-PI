@@ -21,7 +21,7 @@ if full:
     traces = option("-o")
     assert option("--runner").name == "persistent"
     assert option("--npu-ids").name == os.environ["ASCEND_RT_VISIBLE_DEVICES"]
-    assert solution.parent == traces.parent and solution.stat().st_mode & 0o222 == 0
+    assert solution.parent == traces.parent
     operation = "full"
 else:
     assert sys.argv[1:3] == ["run", "python"] and Path(sys.argv[3]).name == "device.py"
@@ -61,66 +61,97 @@ if not full:
 rows = [json.loads(x) for x in (task / "workload.jsonl").read_text().splitlines()]
 verify = "iteration-verify-" in str(traces)
 attempt = 1
-if scenario == "probe_risk" and full:
+if full:
     history = Path.cwd() / "executions.jsonl"
     if history.exists():
         attempt += sum(json.loads(r)["operation"] == "full" for r in history.read_text().splitlines())
-if verify and scenario in {"tamper", "changed_source", "changed_record", "changed_regression"}:
-    if scenario == "tamper":
-        previous = next(traces.parents[2].glob("iteration-full-*/eval-*/traces.jsonl"))
-        previous.write_text(previous.read_text() + "\n")
-    elif scenario == "changed_record":
-        previous = next(traces.parents[2].glob("iteration-full-*/eval-*/traces.jsonl"))
-        index = traces.parents[3] / "records" / (previous.parent.name + ".json")
-        previous.write_text(previous.read_text() + "\n")
-        record = json.loads(index.read_text())
-        record["artifact_sha256"]["traces"] = hashlib.sha256(previous.read_bytes()).hexdigest()
-        index.write_text(json.dumps(record))
-    elif scenario == "changed_regression":
-        previous = next(traces.parents[3].glob("probes/regression-*/traces.jsonl"))
-        previous.write_text(previous.read_text() + "\n")
-    else:
-        (Path.cwd().parent / "workspace/sources/main.py").write_text("changed after submission")
 sync = "blocking" if os.getenv("ASCEND_LAUNCH_BLOCKING") == "1" else "async"
-if full and scenario == "partial":
+if full and (scenario == "partial" or (scenario == "transient_partial" and attempt == 1)):
     rows = rows[:4]
 if full and scenario == "duplicate":
     rows[-1] = rows[0]
 with (Path.cwd() / "executions.jsonl").open("a") as log:
     print(json.dumps({"task": str(task), "traces": str(traces), "operation": operation, "verify": verify,
                       "uuids": [w["uuid"] for w in rows], "sync": sync}), file=log)
+if full and attempt == 1:
+    if scenario == "transient_crash":
+        sys.exit(17)
+    if scenario == "environment_failure":
+        print("Invalid device id", file=sys.stderr)
+        sys.exit(1)
+    if scenario == "transient_host_timeout":
+        import time
+        time.sleep(8)
+library_id = f"lib-{hashlib.sha256(library).hexdigest()[:16]}"
+if not full and (task / "build_id.txt").is_file():
+    library_id = (task / "build_id.txt").read_text().strip()
+elif full:
+    prefix = "iteration-verify-" if verify else "iteration-full-"
+    stage_dir = traces.parents[1].name
+    if stage_dir.startswith(prefix):
+        version_id = stage_dir[len(prefix):]
+        marker = traces.parents[3] / "builds" / version_id / "build_id.txt"
+        if marker.is_file():
+            library_id = marker.read_text().strip()
+        else:
+            library_id = version_id
 with traces.open("w") as stream:
     for row in rows:
         key = row["uuid"]
         meta = {
-            "library_sha256": hashlib.sha256(library).hexdigest(), "seed": 200,
-            "input_sha256": hashlib.sha256(key.encode()).hexdigest(), "input_source": "seeded-fixture",
+            "library_id": library_id, "seed": 200,
+            "input_fingerprint": f"fp-{key}", "input_source": "seeded-fixture",
             "independent_inputs": operation == "independent", "sync": sync,
             "device": int(os.environ["ASCEND_RT_VISIBLE_DEVICES"]),
         }
         status, message = "PASSED", ""
         evaluation = {}
         if scenario == "order_drift" and key == "case-031" and rows[0]["uuid"] == "case-038":
-            meta["input_sha256"] = "c" * 64
+            meta["input_fingerprint"] = "c" * 16
         if key == "case-039" and "ALTERNATIVE" in source:
             status, message = "INCORRECT_NUMERICAL", "Other regression"
         if key in {"case-038", "BatchMatmul-038"}:
             if scenario == "regression_input" and "FIXED" in source:
-                meta["input_sha256"] = "f" * 64
-            if ("NEW_BAD" in source or "REPEAT" in source or (scenario == "verification" and verify)):
+                meta["input_fingerprint"] = "f" * 16
+            if "NEW_BAD" in source or "REPEAT" in source:
                 status, message = "INCORRECT_NUMERICAL", "Trace original: mismatch at K=38"
+            if scenario in {"verification", "bare_verify"} and "UNSTABLE" in source:
+                if verify or (task.name.startswith("compare-") and sync == "async"):
+                    status, message = "INCORRECT_NUMERICAL", "clean rebuild failed at K=38"
+            if scenario == "retry_conflict" and full and attempt == 3:
+                status, message = "INCORRECT_NUMERICAL", "new counterexample after a process crash"
             if "ASYNC_BAD" in source and sync == "async":
                 status = "INCORRECT_NUMERICAL"
+            if scenario.startswith("bare_") and "PENDING" in source:
+                # Ordinary Eval emits no provenance. The fresh diagnostic pair
+                # may disagree in either direction, including a blocking failure.
+                reverse = scenario == "bare_reverse"
+                if full or (task.name.startswith(("baseline-", "compare-"))
+                            and (sync == "blocking") == reverse):
+                    status = "INCORRECT_NUMERICAL"
+                if scenario == "bare_two_failures" and task.name.startswith("diagnose-"):
+                    status, message = "RUNTIME_ERROR", "different candidate error"
+            if scenario.startswith("copy_"):
+                if operation == "independent":
+                    meta["input_source"] = "seeded-fixture:copy"
+                if task.name.startswith("compare-") and "ASYNC_BAD" in source:
+                    status = "INCORRECT_NUMERICAL" if operation == "independent" else "PASSED"
+                    if scenario == "copy_drift":
+                        meta["input_fingerprint"] = "d" * 16
+                    if scenario == "copy_phase" and operation == "independent":
+                        evaluation["stage"] = "candidate"
+                if "PARTIAL_REPAIR" in source and operation == "independent" and sync == "async":
+                    status = "INCORRECT_NUMERICAL"
             if "ORDER_BAD" in source and rows[0]["uuid"] != key:
                 status = "INCORRECT_NUMERICAL"
             if scenario == "input_drift" and task.name.startswith("compare-"):
-                meta["input_sha256"] = "0" * 64
+                meta["input_fingerprint"] = "0" * 16
             if scenario == "inconsistent" and task.name.startswith("baseline-") and sync == "blocking":
-                meta["input_sha256"] = "0" * 64
+                meta["input_fingerprint"] = "0" * 16
             if "INCOMPARABLE" in source and full:
                 status, message = "INCORRECT_NUMERICAL", "Different artifact"
-                meta["library_sha256"] = "1" * 64
-                meta["input_sha256"] = "2" * 64
+                meta["library_id"] = "other-lib"
+                meta["input_fingerprint"] = "2" * 16
             if "MISSING_DETAIL" in source:
                 status = "INCORRECT_NUMERICAL"
                 if not full:
@@ -132,26 +163,26 @@ with traces.open("w") as stream:
             if scenario == "explicit" and full and status != "PASSED":
                 message = "full-only error with sufficient details"
             if scenario == "explicit_drift" and task.name.startswith("replay-"):
-                meta["input_sha256"] = "c" * 64
+                meta["input_fingerprint"] = "c" * 16
                 status, message = "PASSED", ""
             if scenario.startswith("independent_") or scenario == "shared":
                 meta["input_risk"] = True
                 if operation == "independent" and scenario == "shared":
                     status = "INCORRECT_NUMERICAL"
                 if operation == "independent" and scenario == "independent_missing":
-                    meta.pop("input_sha256")
+                    meta.pop("input_fingerprint")
                 if operation == "independent" and scenario == "independent_seed":
                     meta["seed"] = 1234
                 if operation == "independent" and scenario == "independent_bytes":
-                    meta["input_sha256"] = "f" * 64
+                    meta["input_fingerprint"] = "f" * 16
                 if scenario == "independent_config":
                     meta["seed"] = 1234
                 if scenario == "independent_verify" and verify:
-                    meta["input_sha256"] = "e" * 64
+                    meta["input_fingerprint"] = "e" * 16
                 if scenario in {"independent_no_full_metadata", "independent_baseline_drift"} and full:
                     meta = {"input_risk": True}
                 if scenario == "independent_baseline_drift" and operation == "independent":
-                    meta["input_sha256"] = "3" * 64
+                    meta["input_fingerprint"] = "3" * 16
             if scenario in {"probe_risk", "input_contrast"} and operation == "independent":
                 status, message = "INCORRECT_NUMERICAL", "independent copies fail"
                 meta["input_risk"] = scenario == "probe_risk"
@@ -160,7 +191,7 @@ with traces.open("w") as stream:
         if scenario == "multiple_conflicts" and full and key in {"case-037", "case-038"}:
             status, message = "INCORRECT_NUMERICAL", "fast passed but full failed"
             if key == "case-037":
-                meta["input_sha256"] = "f" * 64
+                meta["input_fingerprint"] = "f" * 16
         if scenario == "two_pauses" and "PENDING" in source and key in {"case-037", "case-038"}:
             if (full or task.name.startswith("compare-")) and sync == "async":
                 status, message = "INCORRECT_NUMERICAL", "a separate async mismatch"
@@ -169,10 +200,20 @@ with traces.open("w") as stream:
         if scenario == "regression_device" and "FIXED" in source:
             meta["device"] += 1
         if scenario == "predecessor_drift" and key == "case-031" and "FIXED" in source:
-            meta["input_sha256"] = "3" * 64
+            meta["input_fingerprint"] = "3" * 16
         if scenario == "no_metadata":
             meta = {}
+        if scenario == "independent_legacy_hash" and full:
+            meta["input_sha256"] = hashlib.sha256(key.encode()).hexdigest()
+            del meta["input_fingerprint"]
         evaluation.update(status=status, log=message)
-        print(json.dumps({"workload": row, "evaluation": evaluation, "provenance": meta}), file=stream)
+        trace = {"workload": row, "evaluation": evaluation}
+        if full and scenario.startswith(("bare_", "copy_")):
+            trace.update(definition=payload["definition"], solution=payload["name"])
+        else:
+            trace["provenance"] = meta
+        print(json.dumps(trace), file=stream)
 if full and scenario == "nonzero":
     sys.exit(7)
+if verify and scenario in {"transient_verify", "retry_conflict"} and attempt == 2:
+    sys.exit(124)

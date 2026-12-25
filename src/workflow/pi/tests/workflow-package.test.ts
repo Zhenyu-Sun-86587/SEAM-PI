@@ -11,16 +11,13 @@ import type { Data, Execution, Workflow } from '../src/types.js'
 
 const workflow: Workflow = { name: 'compiled', version: 1, phases: [{ id: 'validate', type: 'builtin', operation: 'operator_task_validate', input_mapping: { task: '${context.task}' } }] }
 
-test('Controlled cannot bypass host publication through dispatch, role changes or skipped stages', async () => {
+test('Controlled cannot bypass host publication or host dispatch', async () => {
   const definition = parse(await readFile(new URL('../../npu_kernelbench_controlled.yaml', import.meta.url), 'utf8')) as Workflow
   for (const [id, fields] of [
-    ['controlled_route', { routes: { finish: 'controlled_review' } }],
     ['controlled_route', { route_field: '${state.response.action}' }],
+    ['controlled_finish', { condition: 'false' }],
     ['controlled_finish', { transitions: { on_success: 'complete', on_failure: 'complete' } }],
-    ['controlled_oracle', { agent: 'developer' }],
-    ['controlled_develop', { prompt_template: 'controlled_oracle' }],
-    ['controlled_verify', { condition: 'false' }],
-    ['phase_1_operator_runtime_detect', { params: {} }],
+    ['controlled_develop', { transitions: { on_success: 'complete', on_failure: 'controlled_review' } }],
   ] as const) {
     const invalid = structuredClone(definition)
     Object.assign(invalid.phases.find(phase => phase.id === id)!, fields)

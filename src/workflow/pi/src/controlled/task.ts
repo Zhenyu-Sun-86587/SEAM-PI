@@ -1,10 +1,10 @@
-import { createHash, randomUUID } from 'node:crypto'
-import { appendFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join, relative } from 'node:path'
 import type { ControlledAgent, PiModel } from '../pi-agent.js'
 import type { Data, Execution, Handler, Result } from '../types.js'
 import { controlledOperations, type DomainBridge } from '../bridge.js'
-import { Exhausted, TaskBudget, type Limits } from './budget.js'
+import { AttemptTimeout, Exhausted, TaskBudget, type Limits } from './budget.js'
 import { bad, belongsTo, caseDelta, comparable, compare, failedSignature, fullPass, matchesRegression, mismatchedInputs, valid,
   type Observation, type Regression, type Row, type Trial, type Version, type Comparison } from './evidence.js'
 import { pageText, readFileIn, restrictedTools, roleTools, sourceInventory, sourcePath, workspaceTool } from './tools.js'
@@ -12,8 +12,20 @@ import { pageText, readFileIn, restrictedTools, roleTools, sourceInventory, sour
 type Route = 'init' | 'plan' | 'develop' | 'oracle' | 'pack' | 'compile' | 'fast' | 'full' | 'verify' |
   'diagnose' | 'baseline' | 'independent' | 'finish'
 type Terminal = 'complete' | 'failed' | 'blocked'
-interface Pause { version: string; candidate_sha256: string; uuid: string; evidence: string[]; reason: string }
+interface Pause {
+  version: string
+  candidate_sha256: string
+  uuid: string
+  evidence: [failed: string, passed: string]
+  reason: 'comparison_pending' | 'conflicting_observations'
+}
 interface Conflict { failed: Observation; other: Observation; uuid: string }
+function opposition(a: Observation, b: Observation, uuid: string): Conflict | undefined {
+  const left = a.rows.find(r => r.uuid === uuid)
+  const right = b.rows.find(r => r.uuid === uuid)
+  if (!left || !right || (left.status === 'PASSED') === (right.status === 'PASSED')) return
+  return left.status === 'PASSED' ? { failed: b, other: a, uuid } : { failed: a, other: b, uuid }
+}
 interface Commission { id: string; question: string; criterion: string; version?: string; evidence: string[] }
 interface ProbeResponse { records: Observation[]; selection?: Data; unsupported?: string }
 interface Failure {
@@ -67,6 +79,7 @@ export class ControlledTask {
   private fast?: Observation
   private primary?: Observation
   private verification?: Observation
+  private retriedEvaluation = false
   private independentCheck?: Observation
   private inputBaseline?: Observation
   private best?: { version: Version; evaluation: string; passed: number; total: number }
@@ -93,7 +106,7 @@ export class ControlledTask {
   }
   private state() {
     return { route: this.route, version: this.current?.id, candidate_sha256: this.current?.candidate_sha256,
-      source_sha256: this.current?.source_sha256, paused: !!this.pause, pause: this.pause,
+      paused: !!this.pause, pause: this.pause,
       pending_conflicts: this.conflicts.length ? this.conflicts.map(c => ({ uuid: c.uuid, evidence: [c.failed.id, c.other.id] })) : undefined,
       input_risk: this.risk, input_risk_evidence: this.observedRisk,
       can_edit: !this.pause && this.route === 'develop', outcome: this.outcome,
@@ -106,18 +119,13 @@ export class ControlledTask {
       budget: after.budget, ...details }
     await appendFile(join(this.root, 'decisions.jsonl'), JSON.stringify(entry) + '\n', { mode: 0o600 })
   }
-  private async authority(extra: Data = {}) {
-    const target = join(this.root, 'authority.json')
-    const value = { run_id: this.runId, ...this.state(), ...extra }
-    await writeFile(target + '.tmp', JSON.stringify(value), { mode: 0o600 })
-    await rename(target + '.tmp', target)
-  }
   private go(route: Route, reason: string, refs = this.refs) {
     this.route = route
     this.reason = reason
     this.refs = refs
   }
   private stop(outcome: Exclude<Terminal, 'complete'>, reason: string, recovery?: string) {
+    this.revokePass()
     this.outcome = outcome
     this.recovery = recovery
     this.go('finish', reason)
@@ -137,9 +145,14 @@ export class ControlledTask {
     if (!this.current) throw new Error('No current frozen version')
     return this.current
   }
+  private revokePass() {
+    this.primary = this.verification = this.independentCheck = this.inputBaseline = undefined
+  }
   private invalidate() {
     if (this.current) this.previous = this.current
-    this.current = this.compiled = this.fast = this.primary = this.verification = this.independentCheck = this.inputBaseline = undefined
+    this.current = this.compiled = this.fast = undefined
+    this.revokePass()
+    this.retriedEvaluation = false
     this.currentCases.clear()
     this.regressionChecks.clear()
     this.consultation = undefined
@@ -225,8 +238,9 @@ export class ControlledTask {
         task: this.card.name, source_files: files, sources, current_plan: this.plan, submission: this.submission,
         counterexamples: [...this.counterexamples], excluded: [...this.excluded],
         regressions: [...this.regressions.values()].map(({ uuid, direction, trial, comparison }) => {
-          const { seed, input_sha256, input_source, device } = trial.rows.find(r => r.uuid === uuid)!
-          return { uuid, direction, comparison, trial: trial.id, order: trial.order, sync: 'async', seed, input_sha256, input_source, device }
+          const { seed, input_fingerprint, input_source, device, sync, independent_inputs } = trial.rows.find(r => r.uuid === uuid)!
+          return { uuid, direction, comparison, trial: trial.id, order: trial.order, sync,
+            independent_inputs, seed, input_fingerprint, input_source, device }
         }),
         observations: this.report, consultation: this.consultation, decisions_pending: this.reason,
         ...(fresh || this.route === 'plan' ? {
@@ -286,10 +300,7 @@ export class ControlledTask {
       let result: unknown
       if (['read', 'edit', 'write'].includes(name)) {
         result = await workspaceTool(this.workspace, name, args, authorize)
-        if (name !== 'read') {
-          this.invalidate()
-          await this.authority()
-        }
+        if (name !== 'read') this.invalidate()
       } else if (name === 'evidence') result = await this.original(role, args)
       else if (name === 'lookup') {
         const id = 'lookup-' + randomUUID()
@@ -307,15 +318,17 @@ export class ControlledTask {
     }
   }
   private repairProbes() {
-    return this.regressions.size + this.conflicts.length + Number(!!this.pause)
+    const count = (failed: Observation | undefined, uuid: string) =>
+      failed?.rows.find(row => row.uuid === uuid)?.sync === 'blocking' ? 2 : 1
+    return this.regressions.size + this.conflicts.reduce((sum, c) => sum + count(c.failed, c.uuid), 0) +
+      (this.pause ? count(this.observations.get(this.pause.evidence[0]!), this.pause.uuid) : 0)
   }
   private verificationProbes() {
     if (!this.risk) return 0
-    // Reserve a same-device baseline when full Eval does not attest the input
-    // bytes. Never substitute the configured seed for a measured fingerprint.
+    // Reserve a same-device baseline for cases without a measured seed and fingerprint.
     const known = new Set<string>()
     for (const run of [this.primary, this.verification]) {
-      for (const row of run?.rows ?? []) if (row.seed !== null && row.input_sha256) known.add(row.uuid)
+      for (const row of run?.rows ?? []) if (row.seed !== null && row.input_fingerprint) known.add(row.uuid)
     }
     return known.size === this.ids.length ? 1 : 2
   }
@@ -335,12 +348,15 @@ export class ControlledTask {
     if (!this.ids.includes(uuid)) throw new Error('Unknown workload UUID')
     if (role === 'oracle' && this.commission?.version !== version.id) throw new Error('Stale commission')
     const reference = this.pause?.uuid === uuid ? this.observations.get(this.pause.evidence[0]!) : this.currentCases.get(uuid)
-    const required_device = reference?.rows.find(r => r.uuid === uuid)?.device
+    const original = reference?.rows.find(r => r.uuid === uuid)
+    const required_device = original?.device
+    const independent = original?.independent_inputs ?? false
     if (name === 'replay') {
-      const response = await this.probes('replay', { required_device, trials: [{ uuids: [uuid], sync: args.sync }] }, 1, false, signal)
+      const response = await this.probes('replay', {
+        required_device, trials: [{ uuids: [uuid], sync: args.sync, independent }],
+      }, 1, false, signal)
       this.observe(response.records, true)
       this.refs = [...new Set([...priorRefs, ...response.records.map(r => r.id)])]
-      await this.authority()
       return response.records.map(record => ({ ...short(record), pause: this.pause }))
     }
     if (!string(args.prediction) || !string(args.falsifier)) throw new Error('Prediction and falsifier are required')
@@ -352,14 +368,14 @@ export class ControlledTask {
     if (factor === 'order' && order.indexOf(uuid) < 1) throw new Error('No preceding workload in public order')
     const movedFirst = factor === 'order' ? [uuid, ...order.filter(id => id !== uuid)] : [uuid]
     for (let i = 0; i < repeats; i++) {
-      trials.push({ uuids: factor === 'order' ? order : [uuid], sync: 'async' },
-        { uuids: movedFirst, sync: factor === 'blocking' ? 'blocking' : 'async', independent: factor === 'inputs' })
+      trials.push({ uuids: factor === 'order' ? order : [uuid], sync: 'async',
+        independent: factor !== 'inputs' && independent },
+      { uuids: movedFirst, sync: factor === 'blocking' ? 'blocking' : 'async', independent: factor === 'inputs' || independent })
     }
     await this.log('prediction', this.state(), { role, id, ...args, trials: trials.length })
     const response = await this.probes('compare', { trials, required_device }, trials.length, role === 'oracle', signal)
     const result = compare(id, version, args, trials, response.records)
     this.observe(response.records, true)
-    await this.authority()
     if (this.pause) result.applies_to_pause = this.matchesPause(result, this.pause)
     this.comparisons.set(id, result)
     if (result.eliminated && result.applies_to_pause !== false && !this.excluded.has(result.eliminated)) {
@@ -379,8 +395,8 @@ export class ControlledTask {
     this.risk = true
   }
   private async record(record: Observation) {
-    if (record.mode === 'probe' && record.rows.some(r => r.library_sha256 &&
-        r.library_sha256 !== this.compiled?.built_library_sha256)) record.status = 'library_mismatch'
+    if (record.mode === 'probe' && record.rows.some(r => r.library_id &&
+        r.library_id !== this.compiled?.build_id)) record.status = 'library_mismatch'
     await this.save(record.id, record)
     if (!belongsTo(this.requireVersion(), record)) throw new Error('Evaluation is not for the current frozen candidate')
     this.observations.set(record.id, record)
@@ -467,7 +483,6 @@ export class ControlledTask {
     if (response.action === 'rollback') {
       const target = [...this.versions.values()].find(v => v.candidate_sha256 === response.candidate_sha256)
       if (!target) return this.go('develop', 'unknown_rollback_target')
-      await this.authority({ route: 'rollback', target: target.id })
       await this.call('rollback', { version: target })
       this.invalidate()
       if (response.incompatible === true) this.algorithm++
@@ -479,14 +494,22 @@ export class ControlledTask {
   }
   private matchesPause(comparison: Comparison, lock: Pause) {
     const original = this.observations.get(lock.evidence[0]!)
-    const contrast = this.observations.get(comparison.evidence[0]!)
+    const contrast = comparison.failed_evidence && this.observations.get(comparison.failed_evidence)
     const failed = original?.rows.find(row => row.uuid === lock.uuid)
-    const reproduced = contrast?.rows.find(row => row.uuid === lock.uuid)
-    if (comparison.factor === 'order' && (!original || !contrast || original.rows.length !== contrast.rows.length ||
+    if (!failed || failed.status === 'PASSED' || !contrast) return false
+    const reproduced = contrast.rows.find(row => row.uuid === lock.uuid)
+    if (comparison.factor === 'inputs') {
+      // The failing copy can differ in storage from the original. Match the
+      // original input source to the arm that used the same storage policy.
+      const same = this.observations.get(comparison.evidence[failed.independent_inputs ? 1 : 0]!)
+        ?.rows.find(row => row.uuid === lock.uuid)
+      if (!same || !comparable(failed, same)) return false
+    }
+    if (comparison.factor === 'order' && (!original || original.rows.length !== contrast.rows.length ||
         !original.rows.every((row, i) => comparable(row, contrast.rows[i]!) && row.sync === contrast.rows[i]!.sync))) return false
     return lock.reason === 'conflicting_observations' && comparison.version_id === this.current?.id && lock.version === this.current?.id &&
       comparison.candidate_sha256 === lock.candidate_sha256 && comparison.uuid === lock.uuid &&
-      !!failed && !!reproduced && comparable(failed, reproduced) && failed.sync === reproduced.sync &&
+      !!reproduced && comparable(failed, reproduced, comparison.factor !== 'inputs') && failed.sync === reproduced.sync &&
       failed.status === reproduced.status && failed.phase === reproduced.phase
   }
   private resume(response: Data) {
@@ -497,22 +520,29 @@ export class ControlledTask {
         !comparison.comparable || !comparison.stable || !comparison.eliminated ||
         !comparison.fix_direction || response.fix_direction !== comparison.fix_direction || !string(response.repair) ||
         regression?.uuid !== lock.uuid || regression?.sync !== 'async') return this.go('develop', 'resume_evidence_insufficient')
-    const trial = this.observations.get(comparison.evidence[0]!)!
-    const key = JSON.stringify([lock.uuid, trial.order, trial.rows[0]!.device, trial.rows.map(row => row.input_sha256)])
-    this.regressions.set(key, { uuid: lock.uuid, direction: comparison.fix_direction, trial, comparison: comparison.id })
+    const failed = this.observations.get(comparison.failed_evidence!)!
+    // A blocking-only failure needs both its exact replay and the promised
+    // async control. An independent failure must replay with independent data.
+    const required = [failed]
+    if (failed.rows[0]!.sync === 'blocking') required.push(this.observations.get(comparison.evidence[0]!)!)
+    for (const trial of required) {
+      const key = JSON.stringify([lock.uuid, trial.rows.map(r =>
+        [r.uuid, r.device, r.sync, r.independent_inputs, r.input_source, r.seed, r.input_fingerprint])])
+      this.regressions.set(key, { uuid: lock.uuid, direction: comparison.fix_direction, trial, comparison: comparison.id })
+    }
     this.report = { ...this.report, repair: response.repair, regression, comparison: comparison.id }
     this.release('controlled_contrast_authorized', [...lock.evidence, comparison.id])
   }
   private async pack() {
     if (this.pause) throw new Error('Paused candidate cannot be replaced')
     this.invalidate()
-    const result = await this.call<{ version?: Version; error?: string }>('pack', { previous: this.previous })
+    const result = await this.call<{ version?: Version; error?: string; diagnostic?: Data }>('pack', { previous: this.previous })
     if (!result.version) {
-      this.report = { pack_error: result.error }
-      return this.go('develop', 'pack_rejected', [])
+      this.report = { pack_error: result.error, diagnostic: result.diagnostic }
+      return this.go('develop', result.diagnostic ? 'python_syntax_error' : 'pack_rejected', [])
     }
     const version = result.version
-    if (version.task_sha256 !== this.card.task_sha256 || version.run_id !== this.runId) throw new Error('Wrong task snapshot')
+    if (version.run_id !== this.runId) throw new Error('Wrong task snapshot')
     this.current = version
     this.priorCases = new Map(this.lastCases)
     this.versions.set(version.id, version)
@@ -533,7 +563,7 @@ export class ControlledTask {
       if (this.regressions.size) return this.stop('blocked', 'regression_unavailable', 'Restore the diagnostic builder')
       return this.go('full', 'diagnostic_build_unsupported')
     }
-    if (result.status !== 'completed' || !result.built_library_sha256) {
+    if (result.status !== 'completed' || !result.build_id) {
       if (result.exit_code === 124) return this.stop('failed', 'budget_exhausted', 'Compiler timed out')
       return this.repair(result)
     }
@@ -565,16 +595,17 @@ export class ControlledTask {
     // The representative set can reorder or omit the very predecessors that
     // caused the failure. Replay each committed trial in its own clean process.
     for (const [key, { uuid, trial, comparison }] of this.regressions) {
+      const { device, sync, independent_inputs } = trial.rows[0]!
       const { records } = await this.probes('regression', {
-        required_device: trial.rows[0]!.device, trials: [{ uuids: trial.order, sync: 'async' }],
+        required_device: device, trials: [{ uuids: trial.order, sync, independent: independent_inputs }],
       })
       const check = records[0]
       this.refs = [comparison, trial.id, ...records.map(r => r.id)]
       if (!check || check.status === 'unsupported') {
         return this.stop('blocked', 'regression_unavailable', 'Restore the diagnostic runner')
       }
-      if (records.length !== 1 || !matchesRegression(trial, check, this.compiled?.built_library_sha256)) {
-        return this.stop('blocked', 'missing_async_regression', 'Repeat the failing order, device and async inputs on the rebuilt library: ' + uuid)
+      if (records.length !== 1 || !matchesRegression(trial, check, this.compiled?.build_id)) {
+        return this.stop('blocked', 'missing_async_regression', 'Repeat the recorded order, device, sync and inputs on the rebuilt library: ' + uuid)
       }
       this.regressionChecks.set(key, check)
       this.updateCases(check)
@@ -657,11 +688,8 @@ export class ControlledTask {
         // Intentional input separation is checked by the independent gate.
         if (row.independent_inputs) continue
         const other = this.currentCases.get(row.uuid)
-        const prior = other?.rows.find(r => r.uuid === row.uuid)
-        if (other && prior && (prior.status === 'PASSED') !== (row.status === 'PASSED')) {
-          const pair = row.status === 'PASSED' ? { failed: other, other: record } : { failed: record, other }
-          this.conflict({ ...pair, uuid: row.uuid }, inTool)
-        }
+        const pair = other && opposition(record, other, row.uuid)
+        if (pair) this.conflict(pair, inTool)
         this.currentCases.set(row.uuid, record)
       }
     }
@@ -696,10 +724,15 @@ export class ControlledTask {
     const pending = this.pending!
     this.pending = undefined
     const { result, uuid } = pending
-    const trials: Trial[] = [{ uuids: [uuid], sync: 'blocking' }]
-    if (baseline) trials.unshift({ uuids: result.order, sync: 'async' })
-    const required_device = result.rows.find(r => r.uuid === uuid)?.device ??
-      pending.conflicting?.rows.find(r => r.uuid === uuid)?.device
+    const failed = result.rows.find(r => r.uuid === uuid)!
+    const independent = failed.independent_inputs
+    const trials: Trial[] = [{ uuids: [uuid], sync: 'blocking', independent }]
+    if (baseline) {
+      const batch = pending.conflicting && pending.conflicting.order.length > result.order.length
+        ? pending.conflicting : result
+      trials.unshift({ uuids: batch.order, sync: 'async', independent })
+    }
+    const required_device = failed.device ?? pending.conflicting?.rows.find(r => r.uuid === uuid)?.device
     const { records } = await this.probes(baseline ? 'baseline' : 'diagnose', { trials, required_device }, trials.length)
     this.refs = [result.id, ...(pending.conflicting ? [pending.conflicting.id] : []), ...records.map(r => r.id)]
     this.report.supplement = records.map(short)
@@ -711,19 +744,35 @@ export class ControlledTask {
     const single = records.at(-1)!
     const a = batch.rows.find(r => r.uuid === uuid)
     const b = single.rows.find(r => r.uuid === uuid)
-    if (!a || !b || (baseline && (!comparable(a, b) || this.pause?.version !== this.current?.id ||
+    if (!a || !b || a.independent_inputs !== independent || b.independent_inputs !== independent ||
+        (baseline && (!comparable(a, b) || this.pause?.version !== this.current?.id ||
         this.pause?.reason !== 'comparison_pending' || a.sync !== 'async' || b.sync !== 'blocking'))) {
       return this.stop('blocked', 'incomparable_baseline', 'Pin library, inputs, device and seed')
     }
-    if (a.status !== b.status || a.phase !== b.phase) {
-      if (baseline) this.pause = undefined
-      return this.conflict({ failed: batch, other: single, uuid })
+    const pair = opposition(batch, single, uuid)
+    if (pair) {
+      // A replacement pair may disagree in the opposite direction. Retain the
+      // original evidence for audit, but bind the lock only to measured rows.
+      const refs = this.refs
+      if (baseline) {
+        this.pause = undefined
+        this.currentCases.set(uuid, pair.failed)
+      }
+      this.conflict(pair)
+      this.refs = refs
+      return
     }
     if (baseline) {
       this.currentCases.set(uuid, batch)
       return this.release('incomparable_original_replaced_by_valid_baseline', this.refs)
     }
     this.repair(result, single)
+  }
+  private restartEvaluation() {
+    // Retry the entire pair once per frozen version. Each new invocation goes
+    // through normal budget admission and obtains a new suite and evaluation ID.
+    this.retriedEvaluation = true
+    this.go('full', 'retry_clean_full_pair')
   }
   private async full(verify: boolean) {
     const version = this.requireVersion()
@@ -733,29 +782,64 @@ export class ControlledTask {
       return this.stop('blocked', 'regression_unavailable', 'Run the required async checks before full evaluation')
     }
     const action = verify ? 'verify' : 'full'
-    const result = await this.budget.measure(action, 1, false, this.execution.signal, (timeout, signal) =>
-      this.call<Observation>(action, { version, timeout }, signal), { verificationProbes: this.verificationProbes() })
+    const prior = this.primary
+    if (verify && !prior) throw new Error('No current full pass to verify')
+    let result: Observation
+    try {
+      result = await this.budget.measure(action, 1, false, this.execution.signal, (timeout, signal) =>
+        this.call<Observation>(action, { version, timeout }, signal), { verificationProbes: this.verificationProbes() })
+    } catch (error) {
+      this.revokePass()
+      if (!(error instanceof AttemptTimeout) || this.execution.signal.aborted) throw error
+      // The host may expire before the evaluator has written feedback.json.
+      const id = 'timeout-' + randomUUID()
+      await this.save(id, { id, action, version_id: version.id, candidate_sha256: version.candidate_sha256,
+        reason: error.message, run_id: this.runId })
+      this.refs = prior ? [prior.id, id] : [id]
+      if (this.retriedEvaluation) throw error
+      return this.restartEvaluation()
+    }
     await this.record(result)
     this.updateCases(result)
     const passed = fullPass(version, this.ids, result)
-    if (result.status === 'blocked' || ['environment', 'reference', 'harness'].includes(result.attribution ?? '')) {
+    if (!passed) {
+      this.revokePass()
+      if (prior) {
+        this.refs = [prior.id, result.id]
+        this.report.revoked_full_pass = prior.id
+      }
+    }
+    if (result.status === 'blocked' || ['environment', 'reference'].includes(result.attribution ?? '')) {
+      return this.stop('blocked', 'evaluation_unavailable', result.summary || result.attribution)
+    }
+    // A worker can disappear after writing a valid prefix while its launcher
+    // still exits zero. Never interpret duplicated or malformed IDs as a prefix.
+    const truncated = result.status === 'completed' && result.mode === 'full' &&
+      !result.malformed.length && result.rows.length < this.ids.length &&
+      result.rows.every((r, i) => r.uuid === this.ids[i] && r.status === 'PASSED')
+    if (!this.retriedEvaluation && (truncated || result.status === 'timeout' || result.exit_code !== 0)) {
+      return this.restartEvaluation()
+    }
+    if (result.attribution === 'harness') {
       return this.stop('blocked', 'evaluation_unavailable', result.summary || result.attribution)
     }
     if (!valid(result)) return this.stop('failed', 'invalid_evaluation', 'Repeat a clean full process with every expected UUID exactly once')
     const count = result.rows.filter(r => r.status === 'PASSED').length
-    if (!this.best || count > this.best.passed) this.best = { version, evaluation: result.id, passed: count, total: this.ids.length }
-    if (verify) {
-      if (!passed || result.id === this.primary?.id) return this.stop('failed', 'verification_failed', 'Inspect the independent rebuild and failing UUIDs')
+    if (!passed && !bad(result).length) return this.stop('failed', 'invalid_evaluation', 'Full verdict or coverage is invalid')
+    if (!this.best || count > this.best.passed || passed) {
+      this.best = { version, evaluation: result.id, passed: count, total: this.ids.length }
+    }
+    // Retain valid full observations across retries even when their approval
+    // was revoked. The fast set may never have exercised the conflicting UUID.
+    this.observe([result])
+    if (this.pause) return this.revokePass()
+    if (!passed) return this.failure(result)
+    if (prior) {
+      if (!verify || result.id === prior.id) throw new Error('Expected a distinct clean verification')
       this.verification = result
-      this.refs = [this.primary!.id, result.id]
+      this.refs = [prior.id, result.id]
       if (this.risk) return this.go('independent', 'check_independent_inputs')
       return this.go('finish', 'verified_twice')
-    }
-    if (!passed) {
-      if (!bad(result).length) return this.stop('failed', 'invalid_evaluation', 'Full verdict or coverage is invalid')
-      this.observe([result])
-      if (this.pause) return
-      return this.failure(result)
     }
     this.primary = result
     this.go('verify', 'clean_rebuild_required')
@@ -785,7 +869,7 @@ export class ControlledTask {
     }
     const mismatch = mismatchedInputs(record, baselines, this.card.seed)
     if (mismatch.length) {
-      return this.stop('blocked', 'independent_input_mismatch', 'Reproduce the original seed and input bytes for: ' + mismatch.join(', '))
+      return this.stop('blocked', 'independent_input_mismatch', 'Reproduce the original seed and input fingerprint for ' + mismatch.join(', '))
     }
     if (bad(record).length) {
       this.updateCases(record)
@@ -805,14 +889,6 @@ export class ControlledTask {
     if (this.risk && (!this.independentCheck || !belongsTo(version, this.independentCheck))) {
       throw new Error('Missing independent input verification')
     }
-    const approvals = [primary, verification, ...this.regressionChecks.values()]
-    if (this.inputBaseline) approvals.push(this.inputBaseline)
-    if (this.independentCheck) approvals.push(this.independentCheck)
-    const record_sha256 = Object.fromEntries(approvals.map(run =>
-      [run.id, createHash('sha256').update(JSON.stringify(run, null, 2)).digest('hex')]))
-    await this.authority({ accepted: [primary.id, verification.id], input_risk: this.risk,
-      independent: this.independentCheck?.id, input_baseline: this.inputBaseline?.id,
-      regressions: [...this.regressionChecks.values()].map(r => r.id), record_sha256 })
     const delivery = await this.call<Data>('publish', { version })
     if (delivery.candidate_sha256 !== version.candidate_sha256 ||
         delivery.published !== join(this.workspace, 'solution.json')) throw new Error('Delivery changed')
@@ -849,7 +925,6 @@ export class ControlledTask {
     const before = this.state()
     this.stop('failed', 'budget_exhausted',
       'Phase ' + execution.phase.id + ' timed out. Review the frozen snapshot and increase the phase allowance before retrying.')
-    await this.authority()
     await this.log('phase_timeout', before, { phase: execution.phase.id, recovery: this.recovery, error: failure.output.error })
     return { status: 'failure', next: 'failed', output: { ...failure.output, ...this.output() } }
   }
@@ -867,14 +942,12 @@ export class ControlledTask {
     if (action === 'init') await mkdir(join(this.root, 'records'), { recursive: true, mode: 0o700 })
     try {
       this.execution = { ...execution, signal: this.budget.signal(execution.signal) }
-      await this.authority()
       await this.step(action)
     } catch (error) {
       execution.signal.throwIfAborted()
       if (error instanceof Exhausted || this.execution?.signal.aborted) this.stop('failed', 'budget_exhausted', String(error))
       else this.stop('blocked', 'host_operation_failed', String(error))
     }
-    await this.authority()
     const response = action === 'review' ? execution.scope.state.response as Data | undefined : undefined
     const resume = response?.action === 'resume' ? {
       candidate_sha256: response.candidate_sha256, evidence_id: response.evidence_id, fix_direction: response.fix_direction,

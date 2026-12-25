@@ -1,8 +1,6 @@
 import type { AgentTool } from '@earendil-works/pi-agent-core'
-import { lstat, mkdir, open, readdir, rename, rm } from 'node:fs/promises'
-import { constants } from 'node:fs'
-import { randomUUID } from 'node:crypto'
-import { dirname, join, relative } from 'node:path'
+import { mkdir, readdir, readFile, realpath, writeFile } from 'node:fs/promises'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 import { Type } from 'typebox'
 import type { Data } from '../types.js'
 
@@ -44,34 +42,44 @@ export function sourcePath(path: string) {
   return path === 'solution_spec.json' || (path.startsWith('sources/') && !/[\\\0]/.test(path)
     && path.split('/').every(name => name.length && name !== '.' && name !== '..'))
 }
-async function checkedFile(root: string, name: string, create = false): Promise<string> {
-  let current = root
-  const parts = name.split('/')
-  for (const [i, part] of parts.entries()) {
-    if (!part || part === '.' || part === '..' || /[\\\0]/.test(part)) throw new Error('Path outside authorized scope')
-    current = join(current, part)
-    const last = i === parts.length - 1
-    let stat
-    try { stat = await lstat(current) }
-    catch (error) {
-      if (!create || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-      if (!last) await mkdir(current, { mode: 0o700 })
-      continue
-    }
-    if (stat.isSymbolicLink() || (last ? !stat.isFile() || stat.nlink !== 1 : !stat.isDirectory())) {
-      throw new Error('Refusing linked or non-regular path')
+function inside(root: string, target: string) {
+  return target === root || target.startsWith(root + sep)
+}
+async function resolveIn(root: string, name: string, create = false): Promise<string> {
+  if (!name || /[\\\0]/.test(name) || name.split('/').some(part => !part || part === '.' || part === '..')) {
+    throw new Error('Path outside authorized scope')
+  }
+  const base = await realpath(root)
+  const target = resolve(base, name)
+  if (!inside(base, target)) throw new Error('Path outside authorized scope')
+  if (!create) {
+    const resolved = await realpath(target)
+    if (!inside(base, resolved)) throw new Error('Path outside authorized scope')
+    return resolved
+  }
+  let ancestor = dirname(target)
+  while (true) {
+    try {
+      const resolved = await realpath(ancestor)
+      if (!inside(base, resolved)) throw new Error('Path outside authorized scope')
+      break
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      const parent = dirname(ancestor)
+      if (parent === ancestor) throw new Error('Path outside authorized scope')
+      ancestor = parent
     }
   }
-  return current
+  try {
+    const resolved = await realpath(target)
+    if (!inside(base, resolved)) throw new Error('Path outside authorized scope')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+  return target
 }
 export async function readFileIn(root: string, name: string): Promise<string> {
-  const path = await checkedFile(root, name)
-  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW)
-  try {
-    const stat = await handle.stat()
-    if (stat.nlink !== 1 || !stat.isFile()) throw new Error('Linked or non-regular file')
-    return await handle.readFile('utf8')
-  } finally { await handle.close() }
+  return await readFile(await resolveIn(root, name), 'utf8')
 }
 export async function sourceInventory(root: string): Promise<string[]> {
   const files: string[] = []
@@ -81,7 +89,6 @@ export async function sourceInventory(root: string): Promise<string[]> {
       if (dir === root && !['sources', 'solution_spec.json'].includes(entry.name)) continue
       if (entry.isDirectory()) await visit(path)
       else if (entry.isFile()) files.push(relative(root, path))
-      else throw new Error('Linked or non-regular source')
     }
   }
   await visit(root)
@@ -104,14 +111,8 @@ export async function workspaceTool(root: string, name: string, args: Data, auth
     if (before.split(target).length !== 2) throw new Error('edit requires exactly one match')
     text = before.replace(target, () => String(args.newText))
   }
-  const dest = await checkedFile(root, path, true)
-  const temporary = join(dirname(dest), '.' + randomUUID())
-  const handle = await open(temporary, 'wx', 0o600)
-  try {
-    try { await handle.writeFile(text) } finally { await handle.close() }
-    authorize()
-    await checkedFile(root, path, true)
-    await rename(temporary, dest)
-  } finally { await rm(temporary, { force: true }) }
+  const dest = await resolveIn(root, path, true)
+  await mkdir(dirname(dest), { recursive: true })
+  await writeFile(dest, text, 'utf8')
   return `Updated ${path}. A new freeze and validation are required.`
 }

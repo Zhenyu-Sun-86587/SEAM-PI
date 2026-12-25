@@ -7,6 +7,7 @@ import importlib.util
 import json
 import math
 import os
+import shutil
 import sys
 import traceback
 from pathlib import Path
@@ -16,12 +17,44 @@ def load(directory: Path, name: str):
     return json.loads((directory / name).read_text(encoding="utf-8"))
 
 
+class UnsupportedDiagnostic(RuntimeError):
+    """The builder or evaluator does not expose a required diagnostic artifact."""
+
+
+def _stage_library(directory: Path, output) -> None:
+    """Normalize alternate builder layouts only when the output is unambiguous."""
+    target = directory / "kernel.so"
+    if target.exists() or target.is_symlink():
+        library = target
+    elif isinstance(output, (str, os.PathLike)) and Path(output).suffix == ".so":
+        library = directory / output
+    else:
+        candidates = [
+            path for path in directory.rglob("*.so")
+            if path.relative_to(directory).parts[0] not in {"runtime", "sources"}
+        ]
+        if len(candidates) != 1:
+            raise UnsupportedDiagnostic(
+                f"Expected one diagnostic library, found {len(candidates)}"
+            )
+        library = candidates[0]
+    if (not library.is_relative_to(directory) or library.resolve() != library
+            or library.relative_to(directory).parts[0] in {"runtime", "sources"}
+            or not library.is_file()):
+        raise ValueError("Builder output must be a regular file in the build directory")
+    if library != target:
+        with library.open("rb") as source, target.open("xb") as dest:
+            shutil.copyfileobj(source, dest)
+
+
 def build(directory: Path, definition, solution, timeout: int) -> None:
     from npu_kernelbench.builder.ascendc_builder import AscendCBuilder
 
-    AscendCBuilder().build(definition, solution, work_dir=str(directory), compile_timeout=timeout)
-    if not (directory / "kernel.so").is_file():
-        raise RuntimeError("AscendCBuilder did not produce kernel.so")
+    directory = directory.resolve(strict=True)
+    output = AscendCBuilder().build(
+        definition, solution, work_dir=str(directory), compile_timeout=timeout
+    )
+    _stage_library(directory, output)
 
 
 def _tensors(value):
@@ -37,41 +70,78 @@ def _tensors(value):
 
 
 def _clone(value):
-    import torch
+    # A single memo keeps repeated arguments and tensor views aliased *within*
+    # the reference copy. PyTorch only deep-copies leaf tensors directly.
+    memo = {}
+    for tensor in _tensors(value):
+        if not tensor.is_leaf and id(tensor) not in memo:
+            leaf = tensor.detach().requires_grad_(tensor.requires_grad)
+            memo[id(tensor)] = copy.deepcopy(leaf, memo)
+    return copy.deepcopy(value, memo)
 
-    if torch.is_tensor(value):
-        return value.detach().clone()
-    if isinstance(value, dict):
-        return {k: _clone(v) for k, v in value.items()}
-    if isinstance(value, (tuple, list)):
-        return type(value)(_clone(v) for v in value)
-    return copy.deepcopy(value)
 
-
-def _input_digest(value) -> str:
-    import torch
-
-    def feed(x):
-        if torch.is_tensor(x):
-            h.update(str((x.dtype, tuple(x.shape), x.stride())).encode())
-            # A byte view handles bfloat16 without converting, rounding or sampling.
-            cpu = x.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
-            try:
-                h.update(memoryview(cpu.numpy()))
-            except (ImportError, RuntimeError):
-                for part in cpu.split(65536):
-                    h.update(bytes(part.tolist()))
-        elif isinstance(x, (tuple, list, dict)):
-            h.update(str((type(x).__name__, len(x))).encode())
-            for item in x.items() if isinstance(x, dict) else x:
-                feed(item)
+def _tensor_samples(tensor) -> list:
+    t = tensor.detach()
+    n = t.numel()
+    if n == 0:
+        return []
+    if n <= 64:
+        sample = t.reshape(-1)
+    else:
+        mid = n // 2
+        indices = [*range(8), mid - 2, mid - 1, mid, mid + 1, n - 4, n - 3, n - 2, n - 1]
+        if t.is_contiguous():
+            sample = t.reshape(-1)[indices]
         else:
-            h.update(repr((type(x).__name__, x)).encode())
-        h.update(b"\x00")
+            shape = t.shape
+            vals = []
+            for flat_idx in indices:
+                coords = []
+                rem = flat_idx
+                for dim in reversed(shape):
+                    coords.append(rem % dim)
+                    rem //= dim
+                coords.reverse()
+                vals.append(t[tuple(coords)])
+            import torch
+            sample = torch.stack(vals)
+    cpu = sample.cpu()
+    if cpu.is_floating_point():
+        return [repr(v) for v in cpu.float().tolist()]
+    return cpu.tolist()
 
-    h = hashlib.sha256()
-    feed(value)
-    return h.hexdigest()
+
+def _input_fingerprint(value) -> str:
+    import torch
+
+    def encode(x):
+        if torch.is_tensor(x):
+            return ["tensor", str(x.dtype), list(x.shape), list(x.stride()), _tensor_samples(x)]
+        if isinstance(x, dict):
+            return ["dict", [[encode(k), encode(v)] for k, v in x.items()]]
+        if isinstance(x, (tuple, list)):
+            return [type(x).__name__, [encode(item) for item in x]]
+        return [type(x).__name__, repr(x)]
+
+    raw = json.dumps(encode(value), separators=(",", ":")).encode()
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def _input_state(value) -> tuple[str, tuple[int, ...]]:
+    # Version counters catch writes through views outside the sample. They are
+    # local to a tensor and must never enter cross-run fingerprint comparisons.
+    versions = tuple(t._version for t in _tensors(value) if not t.is_inference())
+    return _input_fingerprint(value), versions
+
+
+def _library_id(directory: Path, library: Path) -> str:
+    marker = directory / "build_id.txt"
+    if marker.is_file():
+        text = marker.read_text(encoding="utf-8").strip()
+        if text:
+            return text
+    stat = library.stat()
+    return f"{library.name}:{stat.st_size}:{stat.st_mtime_ns}"
 
 
 def _shares(left, right) -> bool:
@@ -128,16 +198,49 @@ def _observed_device(npu, visible: str) -> int | None:
     return int(card) if card.isdecimal() else None
 
 
+def _baseline(evaluator, definition, workload, device, config, independent):
+    """Let KernelBench prepare the exact case and construct its native handle.
+
+    The reference can write in place. Copying the handle after build_baseline
+    would then give the candidate already-modified inputs. Intercept only the
+    reference call in this single-trial subprocess, before any such write.
+    """
+    api = importlib.import_module("npu_kernelbench.evaluator.default")
+    reference = getattr(api, "_run_reference", None)
+    initial = None
+
+    def observe_reference(*args, **kwargs):
+        nonlocal initial
+        inputs = kwargs["inputs"] if "inputs" in kwargs else args[1]
+        initial = _input_state(inputs)
+        if independent:
+            # Preserve positional lists, named inputs, optional values and any
+            # additional evaluator arguments (e.g. device and output names).
+            if "inputs" in kwargs:
+                kwargs["inputs"] = _clone(inputs)
+            else:
+                args = (args[0], _clone(inputs), *args[2:])
+        return reference(*args, **kwargs)
+
+    if reference is not None:
+        api._run_reference = observe_reference
+    try:
+        baseline = evaluator.build_baseline(definition, workload, device, config)
+    finally:
+        if reference is not None:
+            api._run_reference = reference
+    if independent and initial is None:
+        raise ValueError("KernelBench did not expose reference inputs for independent replay")
+    return baseline, initial
+
+
 def probe(directory: Path, definition, solution, independent: bool) -> None:
     import torch
     import torch_npu  # noqa: F401
     from npu_kernelbench.cli.config import BenchmarkConfig
     from npu_kernelbench.data.workload import Workload
-    from npu_kernelbench.evaluator.default import DefaultEvaluator, _run_reference
-    from npu_kernelbench.evaluator.evaluator import BaselineHandle
+    from npu_kernelbench.evaluator.default import DefaultEvaluator
 
-    if independent:
-        from npu_kernelbench.evaluator.generator import gen_inputs
     # A user-supplied config may rely on the runner's default. Record the
     # resolved value from BenchmarkConfig and never invent a seed for full Eval.
     seed = load(directory, "config.json").get("seed")
@@ -147,58 +250,51 @@ def probe(directory: Path, definition, solution, independent: bool) -> None:
         iterations=1,
         npu_id=0,
         npu_ids=[0],
+        work_dir=str(directory),
         enable_anti_hack=[],
         solution_source_dir=str(directory / "sources"),
         **({"seed": seed} if seed is not None else {}),
     )
     visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "")
     library = directory / "kernel.so"
-    binary = hashlib.sha256(library.read_bytes()).hexdigest()
+    lib_id = _library_id(directory, library)
     torch.ops.load_library(str(library))
-    if binary != hashlib.sha256(library.read_bytes()).hexdigest():
-        raise ValueError("library changed during load")
     entry = directory / "sources" / solution.get_entry_path()
     spec = importlib.util.spec_from_file_location("controlled_candidate", entry)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     fn = getattr(module, solution.get_entry_symbol())
     evaluator = DefaultEvaluator()
+    indices = load(directory, "case_indices.json") if hasattr(config, "case_index") else {}
     for line in (directory / "workload.jsonl").read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
         workload = Workload.model_validate(json.loads(line))
+        if indices:
+            config.case_index = indices[workload.uuid]
         provenance = {
-            "library_sha256": binary,
+            "library_id": lib_id,
             "seed": config.seed,
             "independent_inputs": independent,
             "sync": "blocking" if os.getenv("ASCEND_LAUNCH_BLOCKING") == "1" else "async",
             "device": None,
-            "input_source": (
-                "KernelBench.gen_inputs" if independent else "KernelBench.build_baseline"
-            ),
+            "input_source": "KernelBench.build_baseline",
         }
         stage = "reference"
         try:
-            if independent:
-                inputs = gen_inputs(definition, workload, "npu:0", config.seed)
-                outputs = _run_reference(
-                    definition.reference, list(_clone(inputs)), list(definition.outputs)
-                )
-                baseline = BaselineHandle(
-                    definition_name=definition.name,
-                    workload_uuid=workload.uuid,
-                    device="npu:0",
-                    inputs=list(inputs),
-                    outputs=outputs,
-                )
-            else:
-                baseline = evaluator.build_baseline(definition, workload, "npu:0", config)
+            baseline, initial = _baseline(
+                evaluator, definition, workload, "npu:0", config, independent
+            )
             torch.npu.synchronize()
             provenance["device"] = _observed_device(torch.npu, visible)
-            provenance["input_sha256"] = _input_digest(baseline.inputs)
-            provenance["input_risk"] = _shares(baseline.inputs, baseline.outputs)
+            actual = _input_state(baseline.inputs)
+            initial = initial or actual
+            provenance["input_fingerprint"] = initial[0]
+            provenance["input_risk"] = (
+                actual != initial or _shares(baseline.inputs, baseline.outputs)
+            )
             if independent and provenance["input_risk"]:
-                raise ValueError("independent reference shares candidate storage")
+                raise ValueError("independent reference changed or shares candidate inputs")
             expected = [t.detach().cpu().clone() for t in _tensors(baseline.outputs)]
             captured = []
 
@@ -219,7 +315,7 @@ def probe(directory: Path, definition, solution, independent: bool) -> None:
                 raise ValueError("evaluator reported a pass without running the candidate")
             provenance["input_risk"] |= (
                 _shares(captured, baseline.inputs)
-                or _input_digest(baseline.inputs) != provenance["input_sha256"]
+                or _input_state(baseline.inputs) != actual
             )
             evaluation = {"status": status, "log": str(ev.log or "")}
             if status == "INCORRECT_NUMERICAL":
@@ -258,6 +354,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except ImportError as exc:
+    except (ImportError, UnsupportedDiagnostic) as exc:
         print(f"Unsupported diagnostic API: {exc}", file=sys.stderr)
         sys.exit(78)

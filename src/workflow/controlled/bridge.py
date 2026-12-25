@@ -13,8 +13,7 @@ from eval.npu_pool import acquire_npu, is_auto_device, parse_cards, run_with_pg_
 from workflow.operator_benchmark import _prepare_evaluation_runtime, evaluate_and_summarize_operator
 
 from .artifacts import (
-    check_snapshot, clean_rebuild, copy_task, freeze, public_hash, publish, read, regular, rollback,
-    save, sha, version_dir,
+    clean_rebuild, copy_task, freeze, publish, read, rollback, save, version_dir,
 )
 from .context import changed_branches, lookup, select_cases
 from .evidence import compile_error, make_record
@@ -53,6 +52,12 @@ def compile_candidate(root: Path, kb: Path, runtime: Path, version: dict, timeou
     _stage(frozen, directory)
     code, elapsed = _device_process(kb, directory, runtime, "build", timeout, {"VERBOSE": "1"})
     lib = directory / "kernel.so"
+    built = code == 0 and lib.is_file()
+    build_id = None
+    if built:
+        stat = lib.stat()
+        build_id = f"{version['id']}:{stat.st_size}:{stat.st_mtime_ns}"
+        (directory / "build_id.txt").write_text(build_id, encoding="utf-8")
     logs = [directory / "stderr.log", directory / "stdout.log"]
     logs.extend(
         path for path in directory.rglob("*.log") if path not in logs and not path.is_symlink()
@@ -64,17 +69,15 @@ def compile_candidate(root: Path, kb: Path, runtime: Path, version: dict, timeou
         "id": f"compile-{version['id']}",
         "run_id": version["run_id"],
         "version_id": version["id"],
-        "candidate_sha256": sha(directory / "solution.json"),
-        "source_sha256": version["source_sha256"],
-        "task_sha256": version["task_sha256"],
+        "candidate_sha256": version["candidate_sha256"],
         "duration_s": elapsed,
         "exit_code": code,
         "status": (
             "completed"
-            if code == 0 and lib.is_file()
+            if built
             else "unsupported" if code in (0, 78) else "failure"
         ),
-        "built_library_sha256": sha(lib) if code == 0 and lib.is_file() else None,
+        "build_id": build_id,
         "diagnostic": (
             compile_error(log, frozen / "solution.json", read(root / "index.json"))
             if code
@@ -121,9 +124,8 @@ def run_probes(root: Path, kb: Path, runtime: Path, version: dict, kind: str, pa
     build = read(built / "observation.json")
     if build["status"] != "completed":
         return {"unsupported": "diagnostic build unavailable", "records": []}
-    regular(built / "kernel.so")
-    if sha(built / "kernel.so") != build["built_library_sha256"]:
-        raise ValueError("diagnostic library changed after compilation")
+    if not (built / "kernel.so").is_file():
+        return {"unsupported": "diagnostic library missing", "records": []}
     selection = None
     if kind == "fast":
         inferred = changed_branches(card, (frozen / "changes.diff").read_text(encoding="utf-8"))
@@ -139,6 +141,9 @@ def run_probes(root: Path, kb: Path, runtime: Path, version: dict, kind: str, pa
     else:
         trials = params["trials"]
     records = []
+    # Some KernelBench versions select input distributions by the original
+    # case index. Filtering or reordering diagnostic trials must not change it.
+    indices = {key: i for i, key in enumerate(card["order"])}
     # A comparison owns a single device for all of its sequential subprocesses.
     with _lease("fast", kind, params.get("required_device")) as device:
         for trial in trials:
@@ -157,7 +162,10 @@ def run_probes(root: Path, kb: Path, runtime: Path, version: dict, kind: str, pa
             directory = root / "probes" / f"{trial_kind}-{uuid4().hex}"
             _stage(frozen, directory)
             shutil.copyfile(built / "kernel.so", directory / "kernel.so")
+            if (built / "build_id.txt").is_file():
+                shutil.copyfile(built / "build_id.txt", directory / "build_id.txt")
             workloads = [card["cases"][key]["original"] for key in keys]
+            save(directory / "case_indices.json", {key: indices[key] for key in keys})
             (directory / "workload.jsonl").write_text(
                 "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in workloads),
                 encoding="utf-8",
@@ -198,8 +206,6 @@ def full_eval(root: Path, task: Path, kb: Path, version: dict, kind: str, params
     else:
         copy_task(version_dir(root, version), task_copy)
         shutil.copyfile(version_dir(root, version) / "solution.json", task_copy / "solution.json")
-    if public_hash(task_copy) != version["task_sha256"]:
-        raise ValueError("suite inputs changed")
     env_file = task_copy / "suite.env"
     env_file.write_text(runtime.read_text() + "\nASCEND_LAUNCH_BLOCKING=0\n", encoding="utf-8")
     with _lease("full", kind):
@@ -208,8 +214,7 @@ def full_eval(root: Path, task: Path, kb: Path, version: dict, kind: str, params
             timeout=params["timeout"], runtime_env_file=env_file,
         )
     folder = Path(result["evaluation_dir"])
-    if (public_hash(task_copy) != version["task_sha256"]
-            or result.get("evaluated_solution_sha256") != version["candidate_sha256"]):
+    if result.get("evaluated_solution_sha256") != version["candidate_sha256"]:
         raise ValueError("evaluation inputs no longer match the frozen version")
     feedback = read(folder / "feedback.json")
     expected = read(root / "card.json")["order"]
@@ -225,9 +230,6 @@ def controlled(request: dict) -> dict:
     params = execution["input"]
     action = request["operation"]
     constraints = context.get("OPERATOR_CONSTRAINTS", "")
-    card = read(root / "card.json")
-    if card["task_sha256"] != public_hash(task):
-        raise ValueError("public task changed")
     if action == "lookup":
         index = read(root / "index.json")
         return {"results": [lookup(index, req["mode"], req["query"], req.get("conditions"))
@@ -241,14 +243,13 @@ def controlled(request: dict) -> dict:
         return rollback(root, task, run_id, version)
     if action == "publish":
         return publish(root, task, run_id, version)
-    check_snapshot(root, version, task)
     kb = Path(context["KERNELBENCH_ROOT"])
     runtime = Path(
         execution["scope"]["state"]["phase_1_5_operator_runtime_configure"]["environment_file"]
     )
     if action == "compile":
-        result = compile_candidate(root, kb, runtime, version, params["timeout"])
-    elif action in {
+        return compile_candidate(root, kb, runtime, version, params["timeout"])
+    if action in {
         "fast",
         "baseline",
         "diagnose",
@@ -257,10 +258,7 @@ def controlled(request: dict) -> dict:
         "replay",
         "regression",
     }:
-        result = run_probes(root, kb, runtime, version, action, params)
-    elif action in {"full", "verify"}:
-        result = full_eval(root, task, kb, version, action, params, constraints, runtime)
-    else:
-        raise ValueError(f"unknown Controlled operation: {action}")
-    check_snapshot(root, version, task)
-    return result
+        return run_probes(root, kb, runtime, version, action, params)
+    if action in {"full", "verify"}:
+        return full_eval(root, task, kb, version, action, params, constraints, runtime)
+    raise ValueError(f"unknown Controlled operation: {action}")

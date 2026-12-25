@@ -65,7 +65,7 @@ export class PiRuntime implements Runtime {
     }
     signal.throwIfAborted()
     const agent = createPiAgent(roleModels[role]!, workspace, roleTools[role]!,
-      containerBackend ? { mode: 'container', backend: containerBackend } : { mode: 'bwrap' }, session,
+      containerBackend ? { mode: 'container', backend: containerBackend } : { mode: 'local' }, session,
       control?.agent(role, roleModels[role]!))
     this.agents.set(role, agent)
     this.sessionKeys.set(role, key)

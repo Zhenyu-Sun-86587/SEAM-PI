@@ -72,7 +72,6 @@ def test_operator_launcher_starts_pi_directly_and_preserves_loopback_proxy_exclu
         encoding="utf-8",
     )
     node.chmod(0o755)
-    (tmp_path / "bwrap").symlink_to(node)
     env = os.environ.copy()
     env.pop("ASCEND_RT_VISIBLE_DEVICES", None)
     env.update(

@@ -20,7 +20,10 @@ from workflow.controlled.context import (
     select_cases,
     task_card,
 )
-from workflow.controlled.device import _clone, _input_digest, _observed_device, _shares, error_details, probe
+from workflow.controlled.device import (
+    UnsupportedDiagnostic, _baseline, _clone, _input_fingerprint, _observed_device, _shares,
+    _stage_library, build, error_details, probe,
+)
 from workflow.controlled.evidence import compile_error, read_traces
 from workflow.controlled.reference import sample
 
@@ -76,7 +79,9 @@ def test_uuid_card_prefers_reference_semantics_and_preserves_overloads_and_prove
     assert {entry["role"] for entry in examples["results"]} == {"kernel", "host"}
     assert "float32 ND" in docs["query"]
     assert examples["results"][0]["op_name"] == "MatmulCustomMultiCore"
-    assert examples["index_sha256"] == artifacts.sha(Path(index["path"]))
+    assert "index_sha256" not in examples
+    assert "task_sha256" not in card
+    assert examples["version"] == "8.3.RC1"
     assert examples["conditions"]["layouts"] == ["ND"]
     overloads = lookup(index, "symbol", "AscendC::SetHF32")
     assert {entry["signature"] for entry in overloads["results"]} == {"SetHF32(bool)", "SetHF32(int mode)"}
@@ -85,22 +90,14 @@ def test_uuid_card_prefers_reference_semantics_and_preserves_overloads_and_prove
     assert sample(card)["outputs"][0]["shape"] == [1, 1, 1]
 
 
-def test_missing_and_changed_index(task, tmp_path: Path, index):
+def test_missing_index_falls_back_to_cards(tmp_path: Path):
     missing = pin_index(tmp_path / "missing.sqlite")
+    assert not missing["exists"]
     result = lookup(missing, "symbol", "SetHF32")
-    assert result["missing"] == "kb.sqlite" and result["index_sha256"] is None
+    assert result["missing"] == "kb.sqlite" and "index_sha256" not in result
     assert result["fallback_cards"][0]["source_path"].endswith(".md")
     unmatched = lookup(missing, "symbol", "UnrelatedUnknownSymbol")
     assert not unmatched["card_match"] and unmatched["available_cards"]
-    Path(index["path"]).write_text("changed")
-    with pytest.raises(ValueError, match="changed"):
-        lookup(index, "search", "Matmul")
-
-
-def test_index_pin_includes_the_manifest_even_if_database_is_unchanged(index):
-    Path(index["path"]).with_name("manifest.json").write_text('{"version":"other"}')
-    with pytest.raises(ValueError, match="changed"):
-        lookup(index, "example", "Matmul")
 
 
 def test_branch_sides_old_failures_neighbors_and_missing_cases(task):
@@ -185,12 +182,91 @@ def test_independent_tensor_snapshot_catches_inplace_alias_and_reports_both_valu
     original = _clone([x])
     assert _shares([x], x[0])
     assert not _shares([x], original)
-    assert _input_digest([x]) == _input_digest(original)
+    assert _input_fingerprint([x]) == _input_fingerprint(original)
     x[1, 1] = -99
-    assert _input_digest([x]) != _input_digest(original)
+    assert _input_fingerprint([x]) != _input_fingerprint(original)
     assert error_details([x], original) == [
         {"coordinate": [1, 1], "output": 0, "actual": -99.0, "reference": 4.0, "nonfinite": 0}
     ]
+    # Large tensor sampling detects head, middle and tail mutations without full copy.
+    big = torch.arange(1024, dtype=torch.float32).reshape(32, 32)
+    before = _input_fingerprint([big])
+    big[0, 0] = -1.0
+    assert _input_fingerprint([big]) != before
+
+
+def test_independent_clone_preserves_aliases_and_strides_within_the_reference():
+    x = torch.arange(8.0, requires_grad=True) + 1
+    view = x[1::2]
+    inputs = {"args": [x, view], "also": view}
+    cloned = _clone(inputs)
+    assert _input_fingerprint(inputs) == _input_fingerprint(cloned)
+    assert not _shares(cloned, inputs)
+    assert cloned["args"][1] is cloned["also"]
+    assert _shares(cloned["args"][0], cloned["also"])
+    assert cloned["also"].requires_grad
+
+
+@pytest.mark.parametrize("layout", ["standard", "returned", "unique"])
+def test_builder_stages_only_the_identified_library(monkeypatch, tmp_path, layout):
+    class Builder:
+        def build(self, definition, solution, work_dir, compile_timeout):
+            assert compile_timeout == 23
+            root = Path(work_dir)
+            for name in ["build/libop.so", "runtime/cache/extra.so", "sources/existing.so"]:
+                path = root / name
+                path.parent.mkdir(parents=True)
+                path.write_bytes(b"compiled" if name.startswith("build/") else b"ignore")
+            if layout == "standard":
+                (root / "kernel.so").write_bytes(b"standard")
+            if layout == "returned":
+                (root / "build/helper.so").write_bytes(b"ignore")
+                return "build/libop.so"
+            return None
+
+    monkeypatch.setitem(sys.modules, "npu_kernelbench.builder.ascendc_builder",
+                        SimpleNamespace(AscendCBuilder=Builder))
+    build(tmp_path, None, None, 23)
+    assert (tmp_path / "kernel.so").read_bytes() == (b"standard" if layout == "standard" else b"compiled")
+
+
+def test_builder_refuses_ambiguous_missing_linked_or_foreign_outputs(tmp_path):
+    root = tmp_path / "build"
+    root.mkdir()
+    with pytest.raises(UnsupportedDiagnostic):
+        _stage_library(root, None)
+    first = root / "one.so"
+    first.write_bytes(b"one")
+    (root / "two.so").write_bytes(b"two")
+    with pytest.raises(UnsupportedDiagnostic):
+        _stage_library(root, None)
+    outside = tmp_path / "other.so"
+    outside.write_bytes(b"outside")
+    (root / "dir").symlink_to(tmp_path)
+    (root / "linked.so").symlink_to(first)
+    for output in [outside, "../other.so", "linked.so", "dir/other.so"]:
+        with pytest.raises(ValueError, match="regular file"):
+            _stage_library(root, output)
+    assert not (root / "kernel.so").exists()
+    (root / "kernel.so").symlink_to(outside)
+    with pytest.raises(ValueError, match="regular file"):
+        _stage_library(root, None)
+    assert outside.read_bytes() == b"outside"
+
+
+def test_implementation_digest_tracks_raw_literals_and_logical_macro_lines():
+    def implementation(code):
+        return artifacts._implementation({"spec": {}, "sources": [{"path": "op.cpp", "content": code}]})
+
+    raw = 'auto s = u8R"tag(a " // inside\n/* payload */ \\\nmore)tag";'
+    assert implementation(raw) == implementation("/* before */\n" + raw + "// note")
+    for text in ["inside", "payload", "more"]:
+        assert implementation(raw) != implementation(raw.replace(text, "changed"))
+    macro = "#define F(x) x \\\n + 1\nint k = F(2);"
+    assert implementation(macro) == implementation("#define F(x) x + 1 // comment\nint k=F(2);")
+    assert implementation(macro) != implementation("#define F(x) x\n + 1\nint k = F(2);")
+    assert implementation("int a; // ignored \\\n int b;\n") == implementation("int a;")
+    assert implementation("x++ + y") != implementation("x + ++y")
 
 
 def test_observed_device_requires_a_runtime_index_and_visible_mapping():
@@ -200,16 +276,18 @@ def test_observed_device_requires_a_runtime_index_and_visible_mapping():
     assert _observed_device(SimpleNamespace(current_device=lambda: 1), "3,5") == 5
 
 
-def test_device_probe_rechecks_shared_input_pass_on_independent_tensors(monkeypatch, tmp_path):
+def _cpu_probes(monkeypatch, tmp_path, value, reference, candidate_code):
     """Run the actual probe helper on CPU with only the external device APIs replaced."""
     def inputs(definition, workload, device, seed):
         assert seed == 33 and device == "npu:0"
-        return [torch.tensor([[1, 2]], dtype=torch.bfloat16)]
+        return [value.clone()]
 
     class Evaluator:
         def build_baseline(self, definition, workload, device, config):
+            assert config.case_index == 7
             x = inputs(definition, workload, device, config.seed)
-            return SimpleNamespace(inputs=x, outputs=x)
+            api = sys.modules["npu_kernelbench.evaluator.default"]
+            return SimpleNamespace(inputs=x, outputs=api._run_reference(definition.reference, x, ["out"]))
 
         def evaluate(self, definition, workload, fn, baseline, config):
             equal = torch.equal(fn(*baseline.inputs), baseline.outputs[0])
@@ -217,11 +295,9 @@ def test_device_probe_rechecks_shared_input_pass_on_independent_tensors(monkeypa
             return SimpleNamespace(evaluation=SimpleNamespace(status=status, log=""))
 
     modules = {
-        "cli.config": {"BenchmarkConfig": lambda seed=33, **kw: SimpleNamespace(seed=seed)},
+        "cli.config": {"BenchmarkConfig": lambda seed=33, **kw: SimpleNamespace(seed=seed, case_index=0)},
         "data.workload": {"Workload": SimpleNamespace(model_validate=lambda row: SimpleNamespace(**row))},
-        "evaluator.default": {"DefaultEvaluator": Evaluator, "_run_reference": lambda code, args, keys: args},
-        "evaluator.evaluator": {"BaselineHandle": SimpleNamespace},
-        "evaluator.generator": {"gen_inputs": inputs},
+        "evaluator.default": {"DefaultEvaluator": Evaluator, "_run_reference": lambda fn, args, keys: [fn(*args)]},
     }
     for module, values in modules.items():
         monkeypatch.setitem(sys.modules, "npu_kernelbench." + module, SimpleNamespace(**values))
@@ -231,27 +307,131 @@ def test_device_probe_rechecks_shared_input_pass_on_independent_tensors(monkeypa
     monkeypatch.setattr(torch.ops, "load_library", loaded.append)
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "2")
     monkeypatch.setenv("ASCEND_LAUNCH_BLOCKING", "0")
-    definition = SimpleNamespace(name="Alias", reference="def run(x): return x", outputs={"out": {}})
+    definition = SimpleNamespace(name="Alias", reference=reference, outputs={"out": {}})
     solution = SimpleNamespace(get_entry_path=lambda: "main.py", get_entry_symbol=lambda: "run")
     (tmp_path / "sources").mkdir()
-    (tmp_path / "sources/main.py").write_text("def run(x):\n    x[0, 1] += 7\n    return x\n")
+    (tmp_path / "sources/main.py").write_text(candidate_code)
     (tmp_path / "workload.jsonl").write_text('{"uuid":"alias"}\n')
+    (tmp_path / "case_indices.json").write_text('{"alias":7}')
     (tmp_path / "config.json").write_text("{}")
     library = tmp_path / "kernel.so"
     library.write_bytes(b"test-only")
+    (tmp_path / "build_id.txt").write_text("v1:9:12345", encoding="utf-8")
     probe(tmp_path, definition, solution, independent=False)
     probe(tmp_path, definition, solution, independent=True)
     assert loaded == [str(library)] * 2
     shared, separate = map(json.loads, (tmp_path / "traces.jsonl").read_text().splitlines())
+    meta = separate["provenance"]
+    assert meta["independent_inputs"] and meta["device"] == 2 and meta["seed"] == 33
+    assert meta["library_id"] == "v1:9:12345"
+    assert meta["input_fingerprint"] == shared["provenance"]["input_fingerprint"]
+    return shared, separate
+
+
+def test_device_probe_rechecks_shared_input_pass_on_independent_tensors(monkeypatch, tmp_path):
+    shared, separate = _cpu_probes(
+        monkeypatch, tmp_path, torch.tensor([[1, 2]], dtype=torch.bfloat16), lambda x: x,
+        "def run(x):\n    x[0, 1] += 7\n    return x\n",
+    )
     assert shared["evaluation"]["status"] == "PASSED" and shared["provenance"]["input_risk"]
     assert separate["evaluation"]["status"] == "INCORRECT_NUMERICAL"
     assert separate["evaluation"]["error_details"] == [
         {"output": 0, "coordinate": [0, 1], "actual": 9.0, "reference": 2.0, "nonfinite": 0}
     ]
-    meta = separate["provenance"]
-    assert meta["independent_inputs"] and meta["device"] == 2 and meta["seed"] == 33
-    assert meta["library_sha256"] == artifacts.sha(library)
-    assert meta["input_sha256"] == shared["provenance"]["input_sha256"]
+
+
+def test_view_write_outside_sample_triggers_independent_check(monkeypatch, tmp_path):
+    def reference(x):
+        tile = x[16:32]
+        tile *= 2
+        return x.clone()
+
+    shared, separate = _cpu_probes(
+        monkeypatch, tmp_path, torch.ones(131072), reference, "def run(x): return x + 0",
+    )
+    assert shared["evaluation"]["status"] == "PASSED"
+    assert shared["provenance"]["input_risk"]
+    assert separate["evaluation"]["status"] == "INCORRECT_NUMERICAL"
+    assert separate["evaluation"]["error_details"][0]["coordinate"] == [16]
+    assert not separate["provenance"]["input_risk"]
+
+
+def test_candidate_write_outside_sample_is_recorded(monkeypatch, tmp_path):
+    shared, separate = _cpu_probes(
+        monkeypatch, tmp_path, torch.ones(1024), lambda x: x.clone(),
+        "def run(x):\n    result = x.clone()\n    x[16:32] *= 2\n    return result\n",
+    )
+    for trial in (shared, separate):
+        assert trial["evaluation"]["status"] == "PASSED"
+        assert trial["provenance"]["input_risk"]
+
+
+def test_inference_tensors_without_version_counters_still_use_fingerprints(monkeypatch, tmp_path):
+    with torch.inference_mode():
+        shared, separate = _cpu_probes(
+            monkeypatch, tmp_path, torch.ones(128), lambda x: x.clone(), "def run(x): return x + 0",
+        )
+    for trial in (shared, separate):
+        assert trial["evaluation"]["status"] == "PASSED"
+        assert not trial["provenance"]["input_risk"]
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_native_baseline_prepares_custom_inputs_before_isolating_reference(monkeypatch, named):
+    reference_args = []
+
+    def reference(code, inputs, output_names, *, device):
+        assert code == "custom" and output_names == ["out"] and device == "cpu"
+        assert isinstance(inputs, dict if named else list)
+        tensor, optional, sizes = inputs.values() if named else inputs
+        assert optional is None and sizes == [0, 6, 13, 26]
+        reference_args.append(inputs)
+        sizes.append(42)
+        tensor.add_(3)
+        return {"out": tensor}
+
+    api = SimpleNamespace(_run_reference=reference)
+    monkeypatch.setitem(sys.modules, "npu_kernelbench.evaluator.default", api)
+    definition = SimpleNamespace(reference="custom", custom_inputs_entrypoint="make_inputs")
+
+    class Evaluator:
+        def build_baseline(self, definition, workload, device, config):
+            # The evaluator owns any distribution-specific preparation. A direct
+            # gen_inputs call would bypass this and lose the optional argument.
+            assert definition.custom_inputs_entrypoint == "make_inputs"
+            values = {"q": torch.tensor([config.seed]), "optional": None, "lengths": [0, 6, 13, 26]}
+            if named:
+                inputs = values
+                result = api._run_reference(definition.reference, inputs=inputs, output_names=["out"], device=device)
+            else:
+                inputs = list(values.values())
+                result = api._run_reference(definition.reference, inputs, ["out"], device=device)
+            return SimpleNamespace(inputs=inputs, outputs=result, workload_uuid=workload)
+
+    args = Evaluator(), definition, "custom-1", "cpu", SimpleNamespace(seed=33)
+    shared, initial = _baseline(*args, independent=False)
+    separate, copied = _baseline(*args, independent=True)
+    assert shared.workload_uuid == separate.workload_uuid == "custom-1"
+    assert api._run_reference is reference
+    assert _shares(shared.inputs, shared.outputs) and not _shares(separate.inputs, separate.outputs)
+    assert not _shares(reference_args[1], separate.inputs)
+    assert initial[0] == copied[0] == _input_fingerprint(separate.inputs) != _input_fingerprint(shared.inputs)
+    assert shared.outputs["out"].item() == separate.outputs["out"].item() == 36
+
+
+def test_independent_reference_hook_is_restored_on_failure_and_cannot_be_skipped(monkeypatch):
+    def fail(code, inputs):
+        raise RuntimeError("bad inputs")
+
+    api = SimpleNamespace(_run_reference=fail)
+    monkeypatch.setitem(sys.modules, "npu_kernelbench.evaluator.default", api)
+    evaluator = SimpleNamespace(build_baseline=lambda *args: api._run_reference("code", [1]))
+    with pytest.raises(RuntimeError, match="bad inputs"):
+        _baseline(evaluator, None, None, "cpu", None, True)
+    assert api._run_reference is fail
+    evaluator.build_baseline = lambda *args: SimpleNamespace(inputs=[1], outputs=[1])
+    with pytest.raises(ValueError, match="did not expose reference inputs"):
+        _baseline(evaluator, None, None, "cpu", None, True)
 
 
 def test_trace_metadata_never_invents_loaded_library_from_candidate_id(task, tmp_path):
@@ -260,7 +440,7 @@ def test_trace_metadata_never_invents_loaded_library_from_candidate_id(task, tmp
                      'invalid\n{"uuid":"case-2","workload":{"uuid":"case-3"},"evaluation":{"status":"PASSED"}}\n')
     rows, errors = read_traces(trace, task_card(*task, ""), device=0, sync="async")
     assert errors == [2, 3]
-    assert {"library_sha256", "input_sha256", "input_source", "sync", "seed", "device"} <= set(rows[0]["missing"])
+    assert {"library_id", "input_fingerprint", "input_source", "sync", "seed", "device"} <= set(rows[0]["missing"])
     assert rows[0]["device"] is None
     assert rows[0]["requested"] == {"seed": 200, "sync": "async", "device": 0}
 
@@ -294,36 +474,30 @@ def test_cpu_reference_detects_indirect_alias_and_requires_independent_validatio
     (workspace / "sources/main.py").write_text("def run(x): return x + 1")
     root = tmp_path / "controlled"
     root.mkdir()
-    artifacts.save(root / "authority.json", {"run_id": "t", "paused": False, "route": "pack"})
     artifacts.save(root / "research.json", {"reference": observation})
     version = artifacts.freeze(root, workspace, "t", "", None)["version"]
     assert version["input_risk"]
+    assert "task_sha256" not in version and "source_sha256" not in version
 
 
-def test_host_pause_rejects_pack_rebuild_rollback_and_publication_even_if_called_directly(task, tmp_path):
+def test_freeze_syntax_diagnostic_rollback_and_publish(task, tmp_path):
     workspace, _ = task
     candidate(workspace)
     root = tmp_path / "controlled"
     root.mkdir()
-    policy = {"run_id": "t", "paused": False, "route": "pack"}
-    artifacts.save(root / "authority.json", policy)
     version = artifacts.freeze(root, workspace, "t", "", None)["version"]
-    source = workspace / "sources/main.py"
-    before = source.read_bytes()
-    for operation, invoke in [
-        ("pack", lambda: artifacts.freeze(root, workspace, "t", "", version)),
-        ("verify", lambda: artifacts.clean_rebuild(root, workspace, "t", version, root / "verify", "")),
-        ("rollback", lambda: artifacts.rollback(root, workspace, "t", version)),
-        ("finish", lambda: artifacts.publish(root, workspace, "t", version)),
-    ]:
-        artifacts.save(root / "authority.json", {**policy, "paused": True, "route": operation})
-        with pytest.raises(PermissionError):
-            invoke()
-        assert source.read_bytes() == before
-        assert not (workspace / "solution.json").exists()
-    source.write_text("changed")
-    with pytest.raises(ValueError, match="working tree changed"):
-        artifacts.check_snapshot(root, version, workspace)
+    (workspace / "sources/main.py").write_text("def run(x):\n    return (\n")
+    bad = artifacts.freeze(root, workspace, "t", "", version)
+    assert "diagnostic" in bad and bad["diagnostic"]["file"] == "sources/main.py"
+    restored = artifacts.rollback(root, workspace, "t", version)
+    assert restored["restored"] == version["candidate_sha256"]
+    assert (workspace / "sources/main.py").read_text() == "def run(x): return x"
+    artifacts.clean_rebuild(root, workspace, "t", version, root / "verify", "")
+    published = artifacts.publish(root, workspace, "t", version)
+    assert published["candidate_sha256"] == version["candidate_sha256"]
+    assert (workspace / "solution.json").is_file()
+    with pytest.raises(ValueError, match="already occupied"):
+        artifacts.publish(root, workspace, "t", version)
 
 
 def test_spec_cannot_import_a_public_input_or_linked_external_file(task, tmp_path):
@@ -331,7 +505,6 @@ def test_spec_cannot_import_a_public_input_or_linked_external_file(task, tmp_pat
     candidate(workspace)
     root = tmp_path / "controlled"
     root.mkdir()
-    artifacts.save(root / "authority.json", {"run_id": "t", "paused": False, "route": "pack"})
     spec = artifacts.read(workspace / "solution_spec.json")
     spec["sources"].append({"path": "definition.json"})
     artifacts.save(workspace / "solution_spec.json", spec)

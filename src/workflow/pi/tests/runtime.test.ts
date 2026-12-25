@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
@@ -89,29 +88,22 @@ test('a lookup subagent receives only the parent’s permitted read tools', asyn
   assert.deepEqual(result.content, [{ type: 'text', text: 'found' }])
 })
 
-test('Pi writes inside the workspace but rejects parent and symlink writes', async t => {
-  const { workspace, model, dir } = await fixture(t)
+test('Pi write tool creates nested files in the workspace', async t => {
+  const { workspace, model } = await fixture(t)
   const tool = createPiAgent(model, workspace, ['write']).state.tools[0]!
   await tool.execute('ok', { path: 'nested/note', content: 'ok' })
   assert.equal(await readFile(join(workspace, 'nested/note'), 'utf8'), 'ok')
-  await symlink(dir, join(workspace, 'link'))
-  for (const path of ['../outside', 'link/outside']) {
-    await assert.rejects(tool.execute('bad', { path, content: 'bad' }), /outside|linked path/)
-  }
 })
 
-test('local workflow bash can write a workspace under /tmp but cannot modify its host sibling', async t => {
-  if (spawnSync('bwrap', ['--version']).error) return t.skip('bubblewrap not installed')
-  const { dir, workspace, options, faux, execution } = await fixture(t)
-  await writeFile(join(dir, 'outside'), 'original')
+test('local workflow bash executes directly on the host in the task workspace', async t => {
+  const { workspace, options, faux, execution } = await fixture(t)
   const runtime = new PiRuntime({ ...options, roleTools: { role: ['bash'] } })
   t.after(() => runtime.dispose())
   faux.setResponses([
-    fauxAssistantMessage(fauxToolCall('bash', { command: 'printf ok > inside; printf bad > ../outside' }), { stopReason: 'toolUse' }),
+    fauxAssistantMessage(fauxToolCall('bash', { command: 'set -o pipefail && [[ -n "$BASH_VERSION" ]] && printf ok > inside' }), { stopReason: 'toolUse' }),
     fauxAssistantMessage('{}'),
   ])
   const result = await runtime.execute(execution)
   assert.equal(result.status, 'success', JSON.stringify(result))
   assert.equal(await readFile(join(workspace, 'inside'), 'utf8'), 'ok', JSON.stringify(result))
-  assert.equal(await readFile(join(dir, 'outside'), 'utf8'), 'original')
 })

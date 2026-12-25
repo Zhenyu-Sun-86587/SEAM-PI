@@ -3,11 +3,9 @@ import type { Data } from '../types.js'
 export interface Version {
   id: string
   run_id: string
-  source_sha256: string
   implementation_sha256: string
   input_risk: boolean
   candidate_sha256: string
-  task_sha256: string
   snapshot: string
   changes: string
   changes_path: string
@@ -17,8 +15,8 @@ export interface Row {
   uuid: string
   status: string
   phase: string
-  input_sha256: string | null
-  library_sha256: string | null
+  input_fingerprint: string | null
+  library_id: string | null
   input_source: string | null
   seed: number | null
   device: number | null
@@ -36,9 +34,7 @@ export interface Observation {
   kind: string
   run_id: string
   version_id: string
-  source_sha256: string
   candidate_sha256: string
-  task_sha256: string
   mode: 'compile' | 'probe' | 'full'
   exit_code: number | null
   status: string
@@ -53,14 +49,13 @@ export interface Observation {
   selection?: Data
   diagnostic?: Data
   artifacts: Record<string, string>
-  built_library_sha256?: string
+  build_id?: string
   stderr?: string
   error_lookup?: Data
 }
 export function belongsTo(version: Version, result: Observation) {
   return result.version_id === version.id && result.run_id === version.run_id &&
-    result.candidate_sha256 === version.candidate_sha256 && result.source_sha256 === version.source_sha256 &&
-    result.task_sha256 === version.task_sha256
+    result.candidate_sha256 === version.candidate_sha256
 }
 export function covers(ids: string[], result: Observation): boolean {
   const needed = new Set(ids)
@@ -99,12 +94,13 @@ export function caseDelta(ids: string[], result: Observation, previous: Map<stri
   return changes
 }
 export function comparable(a: Row, b: Row, inputs = true) {
-  return a.uuid === b.uuid && a.library_sha256 !== null && a.library_sha256 === b.library_sha256 &&
-    a.input_sha256 !== null && a.input_sha256 === b.input_sha256 && a.seed !== null && a.seed === b.seed &&
+  return a.uuid === b.uuid && a.library_id !== null && a.library_id === b.library_id &&
+    a.input_fingerprint !== null && a.input_fingerprint === b.input_fingerprint && a.seed !== null && a.seed === b.seed &&
     a.input_source !== null && b.input_source !== null &&
     (!inputs || a.input_source === b.input_source && a.independent_inputs === b.independent_inputs) &&
     a.device !== null && a.device === b.device && !!a.sync && !!b.sync &&
-    [a, b].every(r => r.requested.device == null || r.device === r.requested.device)
+    [a, b].every(r => (r.requested.device == null || r.device === r.requested.device) &&
+      (r.requested.sync == null || r.sync === r.requested.sync))
 }
 /** Preserve the actual failing trial. A new build may have a different binary. */
 export interface Regression {
@@ -113,17 +109,17 @@ export interface Regression {
   direction: string
   trial: Observation
 }
-export function matchesRegression(original: Observation, result: Observation, library?: string) {
-  return result.mode === 'probe' && result.kind === 'regression' && valid(result) && !!library &&
+export function matchesRegression(original: Observation, result: Observation, buildId?: string) {
+  return result.mode === 'probe' && result.kind === 'regression' && valid(result) && !!buildId &&
     result.rows.length === original.rows.length && result.rows.every((row, index) => {
       const prior = original.rows[index]!
-      return !row.missing.length && row.sync === 'async' && prior.sync === 'async' &&
+      return !row.missing.length && !!prior.sync && row.sync === prior.sync && row.sync === row.requested.sync &&
         row.uuid === prior.uuid && row.device === prior.device && row.device === row.requested.device &&
         row.input_source === prior.input_source && row.independent_inputs === prior.independent_inputs &&
-        row.seed === prior.seed && row.input_sha256 === prior.input_sha256 && row.library_sha256 === library
+        row.seed === prior.seed && row.input_fingerprint === prior.input_fingerprint && row.library_id === buildId
     })
 }
-/** Independent copies have a different origin. Compare their initial bytes and
+/** Independent copies have a different origin. Compare their initial fingerprint and
  * seed against every known input, even if a full runner omits some metadata. */
 export function mismatchedInputs(check: Observation, baselines: Observation[], configuredSeed: unknown) {
   const prior = baselines.map(run => new Map(run.rows.map(row => [row.uuid, row])))
@@ -132,7 +128,7 @@ export function mismatchedInputs(check: Observation, baselines: Observation[], c
     return prior.some(rows => {
       const baseline = rows.get(row.uuid)
       return baseline && (baseline.seed !== null && baseline.seed !== row.seed ||
-        baseline.input_sha256 !== null && baseline.input_sha256 !== row.input_sha256)
+        baseline.input_fingerprint !== null && baseline.input_fingerprint !== row.input_fingerprint)
     })
   }).map(row => row.uuid)
 }
@@ -146,6 +142,7 @@ export interface Comparison {
   prediction: string
   falsifier: string
   evidence: string[]
+  failed_evidence?: string
   measured: Data[]
   comparable: boolean
   stable: boolean
@@ -164,10 +161,13 @@ export function compare(id: string, version: Version, request: Data, trials: Tri
     comparable: false, stable: false,
   }
   const first = rows[0]
-  if (!first || observations.length !== trials.length || trials.length < 2 || observations.some((obs, index) => {
+  if (!first || observations.length !== trials.length || trials.length < 2 || trials.length % 2 ||
+      new Set(result.evidence).size !== trials.length || observations.some((obs, index) => {
     const row = rows[index]
+    const arm = rows[index % 2]
     const trial = trials[index]!
-    return !row || !belongsTo(version, obs) || !valid(obs) || obs.mode !== 'probe' ||
+    return !row || !arm || !belongsTo(version, obs) || !valid(obs) || obs.mode !== 'probe' ||
+      !comparable(arm, row) || arm.sync !== row.sync ||
       !comparable(first, row, factor !== 'inputs') || row.sync !== trial.sync ||
       row.independent_inputs !== !!trial.independent || JSON.stringify(obs.order) !== JSON.stringify(trial.uuids)
   })) return result
@@ -180,7 +180,8 @@ export function compare(id: string, version: Version, request: Data, trials: Tri
         JSON.stringify(obs.order.filter(key => key !== uuid)) !== JSON.stringify(others) ||
         obs.rows.some(row => {
           const prior = reference.get(row.uuid)
-          return !prior || !comparable(prior, row) || row.sync !== 'async' || row.independent_inputs
+          return !prior || !comparable(prior, row) || row.sync !== 'async' ||
+            row.independent_inputs !== first.independent_inputs
         }))) return result
   }
   result.comparable = true
@@ -190,7 +191,8 @@ export function compare(id: string, version: Version, request: Data, trials: Tri
   const second = rows[1]!
   const firstFailed = first.status !== 'PASSED'
   if (firstFailed === (second.status !== 'PASSED')) return result
-  if (factor === 'blocking' && firstFailed && first.sync === 'async' && second.sync === 'blocking' &&
+  if (factor === 'blocking' && first.sync === 'async' && second.sync === 'blocking' &&
+      first.independent_inputs === second.independent_inputs &&
       observations.every(obs => obs.order.length === 1)) {
     result.eliminated = 'a preceding workload is necessary for the failure'
     result.fix_direction = 'synchronization'
@@ -198,9 +200,12 @@ export function compare(id: string, version: Version, request: Data, trials: Tri
       first.position > 0 && second.position === 0) {
     result.eliminated = 'changing blocking is necessary for the difference'
     result.fix_direction = 'order'
-  } else if (factor === 'inputs' && second.status !== 'PASSED' && !firstFailed) {
+  } else if (factor === 'inputs' && !firstFailed && !first.independent_inputs && second.independent_inputs &&
+      first.sync === 'async' && second.sync === 'async' && observations.every(obs => obs.order.length === 1)) {
     result.eliminated = 'independent candidate inputs pass'
     result.fix_direction = 'inputs'
   }
+  // Keep evidence in execution order. The failed arm can be the second one.
+  if (result.fix_direction) result.failed_evidence = observations[firstFailed ? 0 : 1]!.id
   return result
 }
