@@ -216,6 +216,11 @@ import fcntl, subprocess, sys
 from pathlib import Path
 script, db_path, cards_dir, default_db = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4])
 db_path.parent.mkdir(parents=True, exist_ok=True)
+if db_path.resolve() == default_db.resolve() and not db_path.is_file():
+    sys.path.insert(0, str(Path(script).parent))
+    from query_kb import ensure_index
+    ensure_index(db_path)
+
 def _stale() -> bool:
     if not db_path.is_file():
         return True

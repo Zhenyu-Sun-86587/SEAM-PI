@@ -47,6 +47,21 @@ test('packages are deterministic, independent of YAML at runtime, and detect cor
   await assert.rejects(loadWorkflowPackage(bundle.directory), /integrity mismatch/)
 })
 
+test('first KB lookup preserves a compiled package until the index changes', async context => {
+  const root = await mkdtemp(join(tmpdir(), 'seam-kb-'))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const index = join(root, 'knowledge/ascendc_8.3rc1/index')
+  await mkdir(index, { recursive: true })
+  await writeFile(join(index, 'snapshot.json'), 'bundled')
+  const yaml = join(root, 'workflow.yaml')
+  await writeFile(yaml, stringify(workflow))
+  const bundle = await buildWorkflowPackage(yaml, join(root, 'packages'), root)
+  await writeFile(join(index, 'manifest.json'), 'bundled')
+  await verifyPackageBindings(bundle, root)
+  await writeFile(join(index, 'manifest.json'), 'rebuilt')
+  await assert.rejects(verifyPackageBindings(bundle, root), /dependencies changed/)
+})
+
 test('workflow packages track their own Pi loop and lockfile, independent of the autonomous installation', async context => {
   const root = await mkdtemp(join(tmpdir(), 'seam-bindings-'))
   context.after(() => rm(root, { recursive: true, force: true }))

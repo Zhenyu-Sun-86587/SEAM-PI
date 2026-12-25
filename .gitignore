@@ -1,5 +1,9 @@
 # Local/generated artifacts
 /operator_runs/
+/full/
+/data/kernel_generator/
+/.amp/in/
+/knowledge/README-KB.md
 logs/
 *.log
 
@@ -35,6 +39,7 @@ checkpoints/
 *.tar.gz
 *.tgz
 *.zip
+!/knowledge/ascendc_8.3rc1/snapshot.zip
 *.egg
 *.wav
 

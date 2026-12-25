@@ -40,7 +40,7 @@ bash src/workflow/run_operator.sh /path/to/level1/GELU /path/to/npu-kernelbench 
 
 每次用新的输出目录和 ID。从零开发只复制 `definition.json`、`workload.jsonl` 和可选的 `config.json`。每一行 workload 必须有唯一且非空的字符串 `uuid`。P0 校验任务，P1 探测运行环境并同时查固定资料、抽查小型 CPU 参考，P1.5 创建运行环境。缺设备时状态为 `blocked`，配置成功不能改变这个结论。CPU 抽查使用合成输入，仅供诊断。
 
-资料默认取自 `knowledge/ascendc_8.3rc1/index/kb.sqlite`，可传 `--controlled-kb /path/to/kb.sqlite`。缺库时使用仓库随附的卡片并标明缺项。工作流包绑定检索代码、卡片和现有索引清单。
+资料默认取自 `knowledge/ascendc_8.3rc1/index/kb.sqlite`。首次运行若缺少默认库，P1 会在本地解压[仓库随附的知识库](../knowledge/ascendc_8.3rc1/README.md)。已有本地索引会保留。可传 `--controlled-kb /path/to/kb.sqlite` 指定其他索引。指定路径不存在或默认库与压缩包都缺失时，使用卡片并标明缺项。工作流包绑定检索代码、卡片和索引清单。
 
 ## 哪些结果可以交付
 

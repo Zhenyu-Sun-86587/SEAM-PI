@@ -4,6 +4,12 @@ SEAM 从 KernelBench 任务的参考实现和工作负载生成 Ascend C 算子�
 
 ## 运行算子
 
+`seam-pi` 分支内含 [Ascend C 知识库](knowledge/ascendc_8.3rc1/README.md)。从仓库根目录执行以下命令即可离线查库，首次查询会自动解压。查询不需要 NPU。题库和 NPU KernelBench 需在服务器单独准备。
+
+```bash
+python3 src/scripts/query_kb.py symbol DataCopyPad --limit 1
+```
+
 在 Linux 上准备 Python 3.10+ 和 `uv`。真实评测需要 Ascend NPU、CANN、与设备匹配的 PyTorch 和 `torch_npu`，以及独立的 NPU KernelBench 环境。运行 Pi 还需要 Node.js 22.19+ 和 npm。本地 Bash 工具直接在宿主机执行命令。
 
 按 [Pi 算子运行说明](docs/pi-operator-usage.md) 只构建要用的版本。每个任务需要 `definition.json` 和 `workload.jsonl`。已有 `solution.json` 时，可以直接评测，无需安装 Pi 或配置模型。

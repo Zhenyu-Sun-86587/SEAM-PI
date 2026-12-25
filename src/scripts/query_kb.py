@@ -2,8 +2,7 @@
 """Fast, zero-dependency local lookup CLI for the Ascend C 8.3.RC1 Knowledge Base.
 
 Not vector RAG: exact C++ symbol lookup + Ascend error-code lookup + SQLite FTS5 keyword search.
-Opens kb.sqlite read-only (safe for 8 concurrent NPU cards) and caps output length so agent
-context is never flooded.
+Restores the bundled index on first use, then opens SQLite read-only.
 
 Examples:
   python3 src/scripts/query_kb.py symbol DataCopyPadExtParams
@@ -14,15 +13,19 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import re
 import sqlite3
+import tempfile
+import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent.parent
 DEFAULT_DB = REPO_ROOT / "knowledge" / "ascendc_8.3rc1" / "index" / "kb.sqlite"
+SNAPSHOT = DEFAULT_DB.parents[1] / "snapshot.zip"
 DEFAULT_CARDS_DIR = REPO_ROOT / "knowledge" / "ascendc_8.3rc1" / "cards"
 DEFAULT_RAW_DOCS_DIR = REPO_ROOT / "knowledge" / "ascendc_8.3rc1" / "raw_docs"
 RAW_DOC_EXTS = {".md", ".markdown", ".rst", ".txt"}
@@ -55,19 +58,59 @@ def _fts_query(raw: str) -> str:
     return " OR ".join(terms)
 
 
+def ensure_index(db_path: Path) -> None:
+    """Install the bundled index once. Leave custom databases and local builds alone."""
+    if db_path.is_file() or db_path.resolve() != DEFAULT_DB or not SNAPSHOT.is_file():
+        return
+    with (db_path.parent / ".build.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if db_path.is_file():
+            return
+        root = SNAPSHOT.parent
+        with zipfile.ZipFile(SNAPSHOT) as archive, tempfile.TemporaryDirectory(
+            dir=db_path.parent
+        ) as tmp:
+            # Publish the database last so concurrent readers see complete source files.
+            db = archive.extract("index/kb.sqlite", tmp)
+            for name in archive.namelist():
+                if name.startswith(("raw_docs/", "raw_examples/")) and not (root / name).exists():
+                    archive.extract(name, root)
+            manifest = archive.extract("index/manifest.json", tmp)
+            os.replace(manifest, db_path.parent / "manifest.json")
+            os.replace(db, db_path)
+
+
+def _header_location(path: str) -> str:
+    """The snapshot stores paths relative to CANN. Local builds store absolute paths."""
+    for key in ("ASCEND_TOOLKIT_HOME", "ASCEND_HOME_PATH", "ASCEND_CANN_PACKAGE_PATH"):
+        if os.environ.get(key):
+            return str(Path(os.environ[key]) / path)
+    return str(Path("/usr/local/Ascend/ascend-toolkit/latest") / path)
+
+
+def _source_location(row: sqlite3.Row) -> str:
+    return str(REPO_ROOT / row["abs_path"]) if "abs_path" in row.keys() else row["source_path"]
+
+
 def _open_ro(db_path: Path) -> sqlite3.Connection | None:
+    ensure_index(db_path)
     if not db_path.is_file():
         return None
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     return conn
 
 
-def _fallback_cards_search(query: str, limit: int, cards_dir: Path = DEFAULT_CARDS_DIR) -> list[dict]:
+def _fallback_cards_search(
+    query: str, limit: int, cards_dir: Path = DEFAULT_CARDS_DIR
+) -> list[dict]:
     """Instant fallback over raw Markdown cards if kb.sqlite has not been built yet."""
     if not cards_dir.is_dir():
         return []
-    needles = [w.lower() for w in re.findall(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]+", query) if len(w) > 1 or not w.isascii()]
+    needles = [
+        w.lower() for w in re.findall(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]+", query)
+        if len(w) > 1 or not w.isascii()
+    ]
     hits: list[tuple[int, dict]] = []
     for md in sorted(cards_dir.glob("*.md")):
         text = md.read_text(encoding="utf-8", errors="replace")
@@ -77,14 +120,16 @@ def _fallback_cards_search(query: str, limit: int, cards_dir: Path = DEFAULT_CAR
             low = sec.lower()
             score = sum(1 for n in needles if n in low)
             if score > 0:
-                first_line = sec.splitlines()[0].lstrip("#").strip() if sec.splitlines() else md.stem
+                first_line = sec.splitlines()[0].lstrip("#").strip()
                 hits.append((
                     score,
                     {
                         "title": doc_title,
                         "section": first_line,
                         "tier": "T0_card",
-                        "source_path": str(md.relative_to(REPO_ROOT)) if md.is_relative_to(REPO_ROOT) else str(md),
+                        "source_path": str(
+                            md.relative_to(REPO_ROOT) if md.is_relative_to(REPO_ROOT) else md
+                        ),
                         "line_no": 1,
                         "error_codes": ",".join(sorted(set(ERROR_CODE_RE.findall(sec)))),
                         "body": sec.strip()[:800],
@@ -107,7 +152,11 @@ def query_symbol(
             "mode": "symbol",
             "query": name,
             "db_ready": False,
-            "note": "kb.sqlite not built yet; run `python3 src/scripts/build_ascendc_kb.py` on the NPU host to index CANN 8.3.RC1 headers.",
+            "note": (
+                "kb.sqlite not built yet; run "
+                "`python3 src/scripts/build_ascendc_kb.py` on the NPU host to index "
+                "CANN 8.3.RC1 headers."
+            ),
             "results": [],
         }
     try:
@@ -175,7 +224,7 @@ def query_symbol(
                 "name": r["name"],
                 "kind": r["kind"],
                 "header_path": r["header_path"],
-                "abs_path": r["abs_path"],
+                "abs_path": _header_location(r["abs_path"]),
                 "line_no": r["line_no"],
                 "cann_version": r["cann_version"],
                 "signature": r["signature"][:max_sig_chars],
@@ -246,7 +295,7 @@ def query_error(db_path: Path, query: str, limit: int = 3, max_body_chars: int =
                 "section": r["section"],
                 "tier": r["tier"],
                 "source_path": r["source_path"],
-                "abs_path": r["abs_path"] if "abs_path" in r.keys() else r["source_path"],
+                "abs_path": _source_location(r),
                 "line_no": r["line_no"],
                 "error_codes": r["error_codes"],
                 "body": r["body"][:max_body_chars],
@@ -307,7 +356,7 @@ def query_search(
                         "section": r["section"],
                         "tier": r["tier"],
                         "source_path": r["source_path"],
-                        "abs_path": r["abs_path"] if "abs_path" in r.keys() else r["source_path"],
+                        "abs_path": _source_location(r),
                         "line_no": r["line_no"],
                         "error_codes": r["error_codes"],
                         "body": r["body"][:max_body_chars],
@@ -369,7 +418,10 @@ def query_example(
             "mode": "example",
             "query": query,
             "db_ready": False,
-            "note": "kb.sqlite not built yet; run `python3 src/scripts/sync_ascendc_docs.py --group all` on the NPU host.",
+            "note": (
+                "kb.sqlite not built yet; run "
+                "`python3 src/scripts/sync_ascendc_docs.py --group all` on the NPU host."
+            ),
             "results": [],
         }
     try:
@@ -382,7 +434,10 @@ def query_example(
                 "mode": "example",
                 "query": query,
                 "db_ready": True,
-                "note": "No `examples` table in kb.sqlite yet; run `python3 src/scripts/sync_ascendc_docs.py --group ops`.",
+                "note": (
+                    "No `examples` table in kb.sqlite yet; run "
+                    "`python3 src/scripts/sync_ascendc_docs.py --group ops`."
+                ),
                 "results": [],
             }
 
@@ -415,7 +470,9 @@ def query_example(
         )
         if q_low and " " not in q_low:
             _add(cur.execute(
-                f"SELECT * FROM examples WHERE (op_name_lower = ? OR replace(replace(op_name_lower, '_', ''), '-', '') = ?){where_extra} {repo_order_sql} LIMIT ?",
+                "SELECT * FROM examples WHERE (op_name_lower = ? OR "
+                "replace(replace(op_name_lower, '_', ''), '-', '') = ?)"
+                f"{where_extra} {repo_order_sql} LIMIT ?",
                 (q_low, q_clean, *filter_args, limit * 3),
             ).fetchall())
             has_standalone = any(
@@ -424,14 +481,17 @@ def query_example(
             )
             if len(rows) < limit:
                 _add(cur.execute(
-                    f"SELECT * FROM examples WHERE op_name_lower LIKE ?{where_extra} {repo_order_sql} LIMIT ?",
+                    "SELECT * FROM examples WHERE op_name_lower LIKE ?"
+                    f"{where_extra} {repo_order_sql} LIMIT ?",
                     (f"%{q_low}%", *filter_args, limit * 3),
                 ).fetchall())
             elif not repo and not has_standalone:
                 # Exact hit came only from heavy production repos (e.g. ops-math/matmul); also pull
-                # matching standalone samples (e.g. cann-samples/matmul_custom) so they aren't hidden.
+                # matching samples so they are visible alongside production code.
                 _add(cur.execute(
-                    f"SELECT * FROM examples WHERE op_name_lower LIKE ? AND (lower(repo) LIKE '%samples%' OR lower(repo) LIKE '%devkit%'){where_extra} {repo_order_sql} LIMIT ?",
+                    "SELECT * FROM examples WHERE op_name_lower LIKE ? AND "
+                    "(lower(repo) LIKE '%samples%' OR lower(repo) LIKE '%devkit%')"
+                    f"{where_extra} {repo_order_sql} LIMIT ?",
                     (f"%{q_low}%", *filter_args, max(4, limit)),
                 ).fetchall())
 
@@ -466,7 +526,10 @@ def query_example(
             op_low = (r["op_name_lower"] or "").lower()
             op_clean = re.sub(r"[\s_-]+", "", op_low)
             is_exact = bool(q_low) and (op_low == q_low or (bool(q_clean) and op_clean == q_clean))
-            is_name_hit = is_exact or (bool(q_low) and " " not in q_low and (q_low in op_low or (bool(q_clean) and q_clean in op_clean)))
+            is_name_hit = is_exact or (
+                bool(q_low) and " " not in q_low
+                and (q_low in op_low or (bool(q_clean) and q_clean in op_clean))
+            )
             if is_standalone and is_name_hit:
                 return 0
             if is_exact:
@@ -488,7 +551,7 @@ def query_example(
                 "op_name": r["op_name"],
                 "role": r["role"],
                 "rel_path": r["rel_path"],
-                "abs_path": r["abs_path"],
+                "abs_path": _source_location(r),
                 "api_calls": r["api_calls"],
                 "preview": r["preview"][:max_preview_chars],
             }
@@ -547,7 +610,9 @@ def _format_text(payload: dict) -> str:
     if mode == "raw-docs":
         docs = payload.get("docs") or []
         if not docs:
-            lines.append("No official raw docs synced yet. Run `python3 src/scripts/sync_ascendc_docs.py`.")
+            lines.append(
+                "No official raw docs synced yet. Run `python3 src/scripts/sync_ascendc_docs.py`."
+            )
             return "\n".join(lines)
         lines.append(f"Official raw docs ({len(docs)}/{payload.get('total', len(docs))}):")
         for d in docs:
@@ -561,7 +626,9 @@ def _format_text(payload: dict) -> str:
             return "\n".join(lines)
         for idx, r in enumerate(results, 1):
             apis = f" | apis: {r['api_calls']}" if r.get("api_calls") else ""
-            lines.append(f"[{idx}] [{r['repo']}/{r['role']}] {r['op_name']} -> {r['abs_path']}{apis}")
+            lines.append(
+                f"[{idx}] [{r['repo']}/{r['role']}] {r['op_name']} -> {r['abs_path']}{apis}"
+            )
             if r.get("preview"):
                 lines.append("```cpp")
                 lines.append(r["preview"])
@@ -574,7 +641,10 @@ def _format_text(payload: dict) -> str:
             lines.append(f"No symbol match for '{payload.get('query')}'.")
             return "\n".join(lines)
         for idx, r in enumerate(results, 1):
-            lines.append(f"[{idx}] {r['kind']} {r['name']} ({r['header_path']}:{r['line_no']}, CANN {r['cann_version']})")
+            lines.append(
+                f"[{idx}] {r['kind']} {r['name']} "
+                f"({r['header_path']}:{r['line_no']}, CANN {r['cann_version']})"
+            )
             lines.append("```cpp")
             lines.append(r["signature"])
             lines.append("```")
@@ -602,7 +672,9 @@ def _format_text(payload: dict) -> str:
         lines.append("## Cards & Official Docs")
         for idx, r in enumerate(docs, 1):
             loc = r.get("abs_path") or r["source_path"]
-            lines.append(f"[{idx}] [{r['tier']}] {r['title']} > {r['section']} ({loc}:{r['line_no']})")
+            lines.append(
+                f"[{idx}] [{r['tier']}] {r['title']} > {r['section']} ({loc}:{r['line_no']})"
+            )
             lines.append(r["body"])
             lines.append("")
     if syms:
@@ -618,36 +690,63 @@ def _format_text(payload: dict) -> str:
 def main() -> int:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--db", default=argparse.SUPPRESS)
-    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit raw JSON instead of compact text")
+    common.add_argument(
+        "--json", action="store_true", default=argparse.SUPPRESS,
+        help="emit raw JSON instead of compact text"
+    )
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", default=os.environ.get("SEAM_ASCENDC_KB", str(DEFAULT_DB)))
     parser.add_argument("--json", action="store_true", help="emit raw JSON instead of compact text")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_sym = sub.add_parser("symbol", parents=[common], help="exact/prefix lookup of CANN 8.3.RC1 C++ header symbol")
+    p_sym = sub.add_parser(
+        "symbol", parents=[common],
+        help="exact/prefix lookup of CANN 8.3.RC1 C++ header symbol"
+    )
     p_sym.add_argument("name")
-    p_sym.add_argument("--kind", choices=["", "struct", "class", "func", "macro", "enum"], default="")
+    p_sym.add_argument(
+        "--kind",
+        choices=["", "struct", "class", "func", "macro", "enum"], default=""
+    )
     p_sym.add_argument("--limit", type=int, default=5)
 
-    p_err = sub.add_parser("error", parents=[common], help="lookup CANN error code or mssanitizer message")
+    p_err = sub.add_parser(
+        "error", parents=[common],
+        help="lookup CANN error code or mssanitizer message"
+    )
     p_err.add_argument("query")
     p_err.add_argument("--limit", type=int, default=3)
 
-    p_sea = sub.add_parser("search", parents=[common], help="keyword search over T0/T1 cards, official raw docs, and header symbols")
+    p_sea = sub.add_parser(
+        "search", parents=[common],
+        help="keyword search over T0/T1 cards, official raw docs, and header symbols"
+    )
     p_sea.add_argument("query")
     p_sea.add_argument("--kind", choices=["all", "docs", "symbols"], default="all")
     p_sea.add_argument("--tier", default="")
     p_sea.add_argument("--limit", type=int, default=5)
 
     sub.add_parser("cards", parents=[common], help="list all distilled T0/T1 reference cards")
-    p_raw = sub.add_parser("raw-docs", parents=[common], help="list locally synced official raw doc files")
+    p_raw = sub.add_parser(
+        "raw-docs", parents=[common],
+        help="list locally synced official raw doc files"
+    )
     p_raw.add_argument("--limit", type=int, default=80)
 
-    p_ex = sub.add_parser("example", parents=[common], help="search official Ascend C operator libraries & examples (ops-nn/math/transformer/cv, cann-samples)")
+    p_ex = sub.add_parser(
+        "example", parents=[common],
+        help="search Ascend C libraries and examples"
+    )
     p_ex.add_argument("query")
-    p_ex.add_argument("--repo", default="", help="filter by repo (e.g. ops-math, ops-nn, ops-transformer, cann-samples)")
-    p_ex.add_argument("--role", choices=["", "kernel", "host", "tiling", "readme", "other"], default="")
+    p_ex.add_argument(
+        "--repo", default="",
+        help="filter by repo (e.g. ops-math, ops-nn, ops-transformer, cann-samples)"
+    )
+    p_ex.add_argument(
+        "--role",
+        choices=["", "kernel", "host", "tiling", "readme", "other"], default=""
+    )
     p_ex.add_argument("--limit", type=int, default=8)
 
     args = parser.parse_args()
@@ -656,15 +755,20 @@ def main() -> int:
     if args.command == "cards":
         payload = list_cards()
     elif args.command == "raw-docs":
+        ensure_index(db_path)
         payload = list_raw_docs(limit=args.limit)
     elif args.command == "example":
-        payload = query_example(db_path, args.query, repo=args.repo, role=args.role, limit=args.limit)
+        payload = query_example(
+            db_path, args.query, repo=args.repo, role=args.role, limit=args.limit
+        )
     elif args.command == "symbol":
         payload = query_symbol(db_path, args.name, kind=args.kind, limit=args.limit)
     elif args.command == "error":
         payload = query_error(db_path, args.query, limit=args.limit)
     else:
-        payload = query_search(db_path, args.query, kind=args.kind, tier=args.tier, limit=args.limit)
+        payload = query_search(
+            db_path, args.query, kind=args.kind, tier=args.tier, limit=args.limit
+        )
 
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))

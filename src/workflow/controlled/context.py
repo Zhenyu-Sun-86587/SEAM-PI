@@ -159,6 +159,7 @@ def task_card(task: Path, definition: dict, constraints: str) -> dict:
 
 def pin_index(db: Path) -> dict:
     db = db.resolve()
+    query_kb.ensure_index(db)
     exists = db.is_file()
     version = None
     if exists:

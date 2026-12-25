@@ -50,7 +50,14 @@ async function repositoryBindings(repository: string): Promise<Record<string, st
   // Pin retrieval code and small metadata. Each run records the database path and version.
   await visit('src/scripts', /^query_kb\.py$/)
   await visit('knowledge/ascendc_8.3rc1/cards', /\.md$/)
-  await visit('knowledge/ascendc_8.3rc1/index', /^manifest\.json$/)
+  // A first lookup installs the bundled manifest. Both states describe the same index.
+  const index = 'knowledge/ascendc_8.3rc1/index'
+  await visit(index, /^(manifest|snapshot)\.json$/)
+  const snapshot = bindings[`${index}/snapshot.json`]
+  if (snapshot) {
+    bindings[`${index}/manifest.json`] ??= snapshot
+    delete bindings[`${index}/snapshot.json`]
+  }
   for (const root of [piRoot, `${piRoot}/agent-core`]) {
     await visit(`${root}/src`, /\.ts$/)
     await visit(`${root}/dist`, /\.js$/)

@@ -78,7 +78,7 @@
 | 主机端与计算核如何配合 | `example MatmulCustomMultiCore --role kernel` 可按仓库和角色检索，给出样例名、调用、源码路径和预览；同名还可查 `host`、`tiling` 和 `readme`。 | 检查是否已同步对应算子库，以及命中的文件角色。 |
 | 错误码代表什么 | `error 507015` 返回相关卡片、可能原因和检查办法，能定位到 `06_error_codes_and_sanitizer.md`。 | 对照设备日志和目标环境中的错误码说明。 |
 
-三张内容表都有 FTS5 全文索引。查询脚本通过 `--json` 返回结构化数据，通过 `--db` 或 `SEAM_ASCENDC_KB` 指定数据库。Controlled 另可用 `--controlled-kb` 指定索引。缺库时部分查询可以退回[七张卡片](../knowledge/ascendc_8.3rc1/cards/)，无法获得完整的符号和样例。数据库记录源文件的绝对路径，建议在目标机器上重建。
+三张内容表都有 FTS5 全文索引。查询脚本通过 `--json` 返回结构化数据，通过 `--db` 或 `SEAM_ASCENDC_KB` 指定数据库。Controlled 另可用 `--controlled-kb` 指定索引。默认库首次使用时自动解压，随附索引按仓库和本机 CANN 位置解析路径。若索引不可用，部分查询可退回[七张卡片](../knowledge/ascendc_8.3rc1/cards/)，无法获得完整的符号和样例。
 
 [同步脚本](../src/scripts/sync_ascendc_docs.py)准备原文和样例，[构建脚本](../src/scripts/build_ascendc_kb.py)建索引和 `manifest.json`。自主版启动器可在缺库或默认库卡片更新时尝试重建；任务卡按算子名、参考代码和边界挑选卡片，`kb_context.md` 给路径、清单摘要、最多 6 个样例入口和 4 段各不超过 220 字符的文档摘录。`kb_hints.md` 主要作指引；这两份文件不会把整库自动放入模型。
 
