@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 
 from .artifacts import read, save
-from .context import lookup
+from .knowledge import lookup
 
 _ERROR = re.compile(r"\b(?:fatal )?error(?:\s+[A-Z]\d+)?:", re.I)
 _LOCATION = re.compile(r"(?P<file>[^:\s]+\.(?:cpp|cc|cxx|c|h|hpp|asc)):(?P<line>\d+)(?::\d+)?")
@@ -61,7 +61,7 @@ def compile_error(log: str, solution: Path, index: dict) -> dict:
         ][-6:],
         "declarations": [line for line in notes if "candidate" in line or "declared" in line][:8],
         "diagnostic": "\n".join(lines[max(0, hit - 3) : hit + 15])[:5000],
-        "lookup": lookup(index, "symbol", name, {"call": call}) if name else None,
+        "lookup": lookup(index, "symbol", name) if name else None,
     }
     # Exclude build roots, timestamps, line and column drift. Keep argument types.
     message = _ERROR.split(first, maxsplit=1)[-1]

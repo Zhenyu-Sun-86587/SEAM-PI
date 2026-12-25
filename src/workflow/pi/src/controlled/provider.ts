@@ -12,12 +12,18 @@ function object(value: unknown): value is Data {
 }
 
 /** Apply the host limits after the caller's payload hook, preserving unrelated settings. */
-export function controlledPayload(raw: unknown, generation: number, field: EffortField = 'top-level'): Data {
+export function controlledPayload(raw: unknown, generation: number, field: EffortField = 'top-level',
+                                  thinkingTokens: number | null = null): Data {
   if (!object(raw) || (raw.chat_template_kwargs !== undefined && !object(raw.chat_template_kwargs))) {
     throw new Error('Invalid Controlled provider payload or chat_template_kwargs')
   }
   const template: Data = { ...raw.chat_template_kwargs, enable_thinking: true, preserve_thinking: true }
   const payload: Data = { ...raw, chat_template_kwargs: template, max_tokens: generation }
+  delete payload.max_completion_tokens // vLLM would prefer this over the host's max_tokens.
+  delete template.thinking_token_budget
+  // vLLM counts the forced reasoning end marker against generation, not the thinking budget.
+  if (thinkingTokens === null) delete payload.thinking_token_budget
+  else payload.thinking_token_budget = Math.min(thinkingTokens, generation - 1)
   if (field === 'top-level') delete template.reasoning_effort
   else template.reasoning_effort = 'xhigh'
   if (field === 'template') delete payload.reasoning_effort

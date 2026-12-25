@@ -48,7 +48,7 @@ async function repositoryBindings(repository: string): Promise<Record<string, st
   // The YAML is archived in the package, not a runtime dependency.
   for (const root of ['src/workflow', 'src/eval', 'src/core', '.memory/skills', localSkills]) await visit(root, /\.(md|py|json|sh)$/)
   // Pin retrieval code and small metadata. Each run records the database path and version.
-  await visit('src/scripts', /^query_kb\.py$/)
+  await visit('src/scripts', /^(query_kb|build_ascendc_kb)\.py$/)
   await visit('knowledge/ascendc_8.3rc1/cards', /\.md$/)
   // A first lookup installs the bundled manifest. Both states describe the same index.
   const index = 'knowledge/ascendc_8.3rc1/index'

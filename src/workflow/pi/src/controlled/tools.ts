@@ -14,7 +14,7 @@ const tools = {
   read: ['Read a public task file, solution_spec.json or current sources/... (character offset).', { path: string, ...page }],
   write: ['Create or replace solution_spec.json or sources/... during authorized development.', { path: string, content: Type.String() }],
   edit: ['Replace exactly one occurrence in a current source file.', { path: string, oldText: string, newText: Type.String() }],
-  lookup: ['Query the pinned CANN index and fallback cards.', { mode: Type.Union(['example', 'symbol', 'search', 'error'].map(s => Type.Literal(s))), query: string }],
+  lookup: ['Find CANN details missing from the brief. symbol: exact SDK name and overloads; search: technical card keywords and API names; error: device error code; example: generic API usage only. Returns an evidence id. Repeated queries return the same id.', { mode: Type.Union(['example', 'symbol', 'search', 'error'].map(s => Type.Literal(s))), query: string }],
   evidence: ['Read a supplied evidence ID. Optional file selects a named artifact or sources/... within a snapshot.', { id: string, file: Type.Optional(string), ...page }],
   replay: ['Replay a single current counterexample in a fresh process. This alone cannot lift a pause.', { uuid: string, sync: Type.Union([Type.Literal('async'), Type.Literal('blocking')]) }],
   oracle_probe: ['Run the frozen build once on the listed UUIDs in order, with separate reference inputs. Shorten a failing sequence or mark floating inputs of a single case. Each marker selects an input by name or zero-based index string and fills it with value, plus the coordinate along axis if supplied. Diagnostic only; use compare_runs for a release check.', {
@@ -106,20 +106,38 @@ export function pageText(text: string, args: Data): string {
   const end = start + Number(args.limit ?? 16000)
   return text.slice(start, end) + (text.length > end ? `\n[more available at offset ${end}]` : '')
 }
-export async function workspaceTool(root: string, name: string, args: Data, authorize: () => void): Promise<string> {
-  authorize()
+/** Only a submission hint. The packer validates the actual candidate. */
+export async function declaredSourcesReady(root: string) {
+  try {
+    const { sources } = JSON.parse(await readFileIn(root, 'solution_spec.json'))
+    if (!Array.isArray(sources) || !sources.length) return false
+    for (const entry of sources) {
+      if (typeof entry?.path !== 'string' || !entry.path.startsWith('sources/') || !sourcePath(entry.path)) return false
+      const text = await readFileIn(root, entry.path)
+      if (!text.trim() || text.includes('SEAM_TODO')) return false
+    }
+    return true
+  } catch { return false } // The manifest or a file may still be in progress.
+}
+export async function workspaceTool(root: string, name: string, args: Data, authorize: () => void) {
   const path = String(args.path)
   if (!sourcePath(path) && !(name === 'read' && publicFiles.includes(path))) throw new Error('Path outside authorized scope')
-  if (name === 'read') return pageText(await readFileIn(root, path), args)
+  if (name === 'read') return { text: pageText(await readFileIn(root, path), args) }
+  const before = await readFileIn(root, path).catch(error => {
+    if (name === 'write' && error.code === 'ENOENT') return undefined
+    throw error
+  })
   let text = String(args.content)
   if (name === 'edit') {
-    const before = await readFileIn(root, path)
     const target = String(args.oldText)
-    if (before.split(target).length !== 2) throw new Error('edit requires exactly one match')
+    if (before === undefined || before.split(target).length !== 2) throw new Error('edit requires exactly one match')
     text = before.replace(target, () => String(args.newText))
   }
+  if (before === text) return { text: `Unchanged ${path}.`, changed: false, substantive: false }
   const dest = await resolveIn(root, path, true)
+  authorize()
   await mkdir(dirname(dest), { recursive: true })
   await writeFile(dest, text, 'utf8')
-  return `Updated ${path}. A new freeze and validation are required.`
+  const substantive = !!text.trim() && text.replace(/\s/g, '') !== before?.replace(/\s/g, '')
+  return { text: `Updated ${path}. A new freeze and validation are required.`, changed: true, substantive }
 }

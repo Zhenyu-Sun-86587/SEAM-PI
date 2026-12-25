@@ -4,7 +4,7 @@ import sqlite3
 from pathlib import Path
 
 from scripts import query_kb
-from workflow.controlled.context import lookup, pin_index
+from workflow.controlled.knowledge import lookup, pin_index
 
 
 def test_snapshot_installs_offline_and_resolves_sources(tmp_path, monkeypatch):
@@ -25,13 +25,18 @@ def test_snapshot_installs_offline_and_resolves_sources(tmp_path, monkeypatch):
     index = pin_index(db)
     assert index["version"] == json.loads(manifest.read_text())["cann_version"]
     assert (db.parent / "manifest.json").read_bytes() == manifest.read_bytes()
-    symbol = lookup(index, "symbol", "DataCopyPad")["results"][0]
+    symbol = query_kb.query_symbol(db, "DataCopyPad")["results"][0]
     assert symbol["name"] == "DataCopyPad"
     assert Path(symbol["abs_path"]).is_relative_to(tmp_path / "toolkit")
-    sample = lookup(index, "example", "MatmulCustomMultiCore")["results"][0]
+    sample = query_kb.query_example(db, "MatmulCustomMultiCore")["results"][0]
     assert Path(sample["abs_path"]).is_file()
     doc = query_kb.query_search(db, "Matmul", kind="docs", tier="official_doc")["docs"][0]
     assert Path(doc["abs_path"]).is_file()
+    # The general CLI still serves source examples. Controlled only sees the SDK interface.
+    assert not lookup(index, "example", "MatmulCustomMultiCore")["results"]
+    overloads = lookup(index, "symbol", "AscendC::Abs")["results"]
+    assert overloads and all(d["name"] == "Abs" and "basic_api/interface/" in d["header_path"]
+                             and "abs_path" not in d for d in overloads)
 
 
 def test_existing_local_index_takes_precedence(tmp_path, monkeypatch):

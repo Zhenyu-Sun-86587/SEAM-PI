@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test, type TestContext } from 'node:test'
 import { createFauxCore, fauxAssistantMessage, fauxToolCall, getCurrentTools, type TranscriptContext } from '@earendil-works/pi-ai'
+import { SessionManager } from '@earendil-works/pi-coding-agent'
 import { SeamController } from '../src/controller.js'
 import { roleTools } from '../src/controlled/tools.js'
 import type { Limits } from '../src/controlled/budget.js'
@@ -18,16 +19,15 @@ const python = process.env.SEAM_TEST_PYTHON || 'python3'
 const json = (value: unknown) => fauxAssistantMessage(JSON.stringify(value))
 const tool = (name: string, args: Parameters<typeof fauxToolCall>[1]) => fauxAssistantMessage(fauxToolCall(name, args), { stopReason: 'toolUse' })
 const edit = (oldText: string, newText: string) => tool('edit', { path: 'sources/main.py', oldText, newText })
-const plan = json({ algorithm: 'vector', tiling: 'shared contract', precision: 'float32', symbols: ['SetHF32'] })
 const submit = json({ action: 'submit' })
 const stop = json({ action: 'stop', reason: 'no alternative' })
 const spec = { name: 'test', definition: 'Toy', entry_point: 'sources/main.py::run', sources: [{ path: 'sources/main.py' }] }
 const source = (marker: string) => 'def run(x):\n    return x + 1\nvariant = ' + JSON.stringify(marker) + '\n'
 const initial = (marker: string) => [
-  plan, tool('write', { path: 'solution_spec.json', content: JSON.stringify(spec) }),
+  tool('write', { path: 'solution_spec.json', content: JSON.stringify(spec) }),
   tool('write', { path: 'sources/main.py', content: source(marker) }), submit,
 ]
-const latest = ({ messages }: TranscriptContext) => JSON.stringify(messages.at(-1))
+const latest = ({ messages }: TranscriptContext) => JSON.stringify(messages.findLast(m => m.role !== 'system'))
 const parse = async (path: string) => JSON.parse(await readFile(path, 'utf8'))
 const lines = async (path: string) => (await readFile(path, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
 const hash = async (path: string) => createHash('sha256').update(await readFile(path)).digest('hex')
@@ -89,6 +89,109 @@ esac
   }
   return { root, workspace, kb, run, faux, controller }
 }
+
+test('Prepare opens an editable scaffold with complete cards and catches setup errors before compiling', async t => {
+  const { run, faux, workspace } = await fixture(t)
+  await writeFile(join(workspace, 'definition.json'), JSON.stringify({
+    name: 'Toy', reference: 'def run(x): return torch.abs(x)', inputs: { x: {} }, outputs: { y: {} },
+  }))
+  const rows = [71, 112].map(n => ({ uuid: `u${n}`, inputs: { x: { type: 'random', dtype: 'float32', shape: [n] } } }))
+  await writeFile(join(workspace, 'workload.jsonl'), rows.map(r => JSON.stringify(r)).join('\n'))
+  let first: any
+  const errors: string[] = []
+  const manifest = { ...spec, sources: [...spec.sources, { path: 'sources/kernel.asc' }] }
+  faux.setResponses([
+    ctx => {
+      first = JSON.parse(lastBody(ctx).split('\n').at(-2)!)
+      return tool('edit', { path: 'sources/op_kernel/kernel.cpp', oldText: 'seam_kernel(', newText: 'draft_kernel(' })
+    }, submit,
+    ctx => { errors.push(lastBody(ctx)); return tool('write', { path: 'sources/kernel.asc', content: '// draft' }) },
+    tool('write', { path: 'solution_spec.json', content: JSON.stringify({ ...manifest, build_method: 'ascend' }) }), submit,
+    ctx => { errors.push(lastBody(ctx)); return tool('write', { path: 'solution_spec.json', content: JSON.stringify(manifest) }) },
+    submit, ctx => { errors.push(lastBody(ctx)); return stop },
+  ])
+  const result = await run()
+  assert.equal(first.route, 'develop')
+  assert.equal(first.can_edit, true)
+  assert.equal(first.scaffold.build_method, 'cmake')
+  assert.equal(first.environment.target_soc, 'Ascend910B3')
+  assert.deepEqual(first.specification.profile.inputs.x[0].dimension_ranges, [[71, 112]])
+  assert.ok(first.knowledge.cards.some((c: any) => c.body.includes('DataCopyPad(')))
+  assert.deepEqual(first.knowledge, (await parse(join(result.directory, 'research.json'))).knowledge)
+  assert.match(first.sources['sources/op_host/host.cpp'], /TORCH_LIBRARY/)
+  assert.doesNotMatch(JSON.stringify(first.sources), /torch\.abs|AscendC::Abs/)
+  assert.match(await readFile(join(workspace, 'sources/op_kernel/kernel.cpp'), 'utf8'), /draft_kernel/)
+  assert.match(errors[0]!, /SEAM_TODO.*op_kernel/)
+  assert.match(errors[1]!, /spec.build_method.*ascend.*bisheng/)
+  assert.match(errors[2]!, /bisheng.*kernel.asc/)
+  assert.ok(errors.every(e => JSON.parse(e.split('\n').at(-2)!).knowledge === undefined))
+  assert.equal(result.state.budget.builds, 40)
+  assert.equal(result.decisions.filter(d => d.event === 'session').length, 1)
+  assert.equal(result.decisions.filter(d => d.event === 'compile').length, 0)
+})
+
+test('empty lookups and blank or repeated writes give way to one investigation and an early submit hint', async t => {
+  const { run, faux } = await fixture(t)
+  const missing = { mode: 'symbol', query: 'NoSuchSeamApi' }
+  const query = tool('lookup', missing)
+  const blank = tool('write', { path: 'sources/unused.cpp', content: '  \n' })
+  const notices: string[] = []
+  let ticket: any
+  faux.setResponses([
+    fauxAssistantMessage([fauxToolCall('lookup', missing), fauxToolCall('lookup', { ...missing, query: 'MissingAlt' })], { stopReason: 'toolUse' }),
+    query, ctx => { notices.push(lastBody(ctx)); return blank }, blank,
+    ctx => { notices.push(lastBody(ctx)); return query }, query,
+    ctx => {
+      ticket = JSON.parse(lastBody(ctx).split('\n').at(-2)!)
+      return json({ verdict: 'narrowed', evidence: ['card'], scope: 'input', next_check: 'verify the draft signature' })
+    },
+    ...initial('OK').slice(0, -1), ctx => { notices.push(lastBody(ctx)); return submit },
+  ])
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  assert.equal(ticket.trigger, 'development_stalled')
+  assert.match(notices[0]!, /consult/)
+  assert.match(notices[1]!, /Two more/)
+  assert.match(notices[2]!, /submit now/)
+  const turns = result.decisions.filter(d => d.event === 'tool_turn')
+  assert.deepEqual(turns.slice(0, 6).map(d => d.idle_turns), [1, 2, 3, 4, 5, 6])
+  assert.deepEqual(turns.filter(d => d.signal).map(d => d.signal), ['no_new_evidence', 'no_new_evidence', 'submit_candidate'])
+  const calls = result.decisions.filter(d => d.event === 'tool' && d.name === 'lookup')
+  assert.equal(calls[0].id, calls[2].id)
+  assert.ok(calls[2].repeated && calls[2].new_items === 0 && calls[2].returned_bytes < calls[0].returned_bytes)
+  assert.equal(result.decisions.filter(d => d.event === 'session' && d.role === 'developer').length, 1)
+  assert.equal(result.decisions.filter(d => d.event === 'compile').length, 1)
+})
+
+test('rereading a supplied card and writing whitespace cannot renew a stalled investigation', async t => {
+  const { run, faux } = await fixture(t)
+  const reread = tool('lookup', { mode: 'example', query: 'DataCopyPad' })
+  const unresolved = json({ verdict: 'unresolved', evidence: [], scope: 'draft', next_check: 'implement the kernel' })
+  faux.setResponses([reread, reread, reread, reread, reread, reread, unresolved,
+    tool('write', { path: 'sources/empty.cpp', content: ' \n' }), reread, reread, reread, reread, reread])
+  const result = await run()
+  assert.equal(result.state.reason, 'development_stalled', result.details)
+  const first = result.decisions.find(d => d.event === 'tool' && d.name === 'lookup')
+  const answer = await parse(join(result.directory, 'records', first.id + '.json'))
+  assert.ok(answer.results.some((c: any) => c.body.includes('DataCopyPad(')))
+  assert.equal(first.new_items, 0)
+  assert.equal(result.decisions.filter(d => d.event === 'session' && d.role === 'oracle').length, 1)
+  assert.equal(result.decisions.filter(d => d.event === 'compile').length, 0)
+})
+
+test('new pages allow continued research after a no-edit hint, without a forced investigation', async t => {
+  const { run, faux } = await fixture(t)
+  const page = (offset: number) => tool('read', { path: 'workload.jsonl', offset, limit: 30 })
+  let hint = ''
+  faux.setResponses([page(0), page(30), page(60), page(90), ctx => { hint = lastBody(ctx); return page(120) },
+    page(150), page(180), ...initial('OK')])
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  assert.match(hint, /compilable candidate/)
+  assert.ok(!result.sessions.oracle)
+  assert.equal(result.decisions.filter(d => d.signal === 'no_edit').length, 1)
+  assert.ok(!result.decisions.some(d => d.signal === 'no_new_evidence'))
+})
 
 test('a Python syntax failure returns a precise location and source before any compiler runs', async t => {
   const { run, faux } = await fixture(t)
@@ -290,9 +393,8 @@ const consult = json({ action: 'consult', question: 'Does 038 require a predeces
 const resume = (sha: string, id: string, uuid = 'case-038') => json({ action: 'resume', candidate_sha256: sha, evidence_id: id,
   fix_direction: 'synchronization', repair: 'order the host submission on the current stream',
   regression: { uuid, sync: 'async' } })
-function lastBody(ctx: TranscriptContext) {
-  const message = ctx.messages.at(-1)!
-  if (message.role === 'system') throw new Error('expected a prompt or a tool result')
+function lastBody(ctx: TranscriptContext, role?: 'toolResult') {
+  const message = role ? ctx.messages.findLast(m => m.role === role)! : ctx.messages.findLast(m => m.role !== 'system')!
   return typeof message.content === 'string' ? message.content : message.content.map(b => b.type === 'text' ? b.text : '').join('')
 }
 
@@ -403,7 +505,6 @@ test('BatchMatmul-038: real tools cannot edit or replace while paused; a stable 
   const checks: string[] = []
   const denied = (context: TranscriptContext) => { checks.push(latest(context)); return tool('write', { path: 'solution.json', content: 'BAD' }) }
   faux.setResponses([
-    json({ algorithm: 'batched matrix multiplication', tiling: 'batch, M, K, N', precision: 'input dtype', symbols: ['SetHF32'] }),
     tool('write', { path: 'solution_spec.json', content: JSON.stringify({ ...spec, definition: 'BatchMatmul' }) }),
     tool('write', { path: 'sources/main.py', content: candidate }), submit,
     ctx => {
@@ -526,7 +627,7 @@ test('different consultation tickets are isolated; unreferenced conclusions neve
     },
     ctx => {
       firstRead = lastBody(ctx)
-      return json({ verdict: 'answered', evidence: ['stale-run-id'], scope: 'trust-me', next_check: 'deliver' })
+      return json({ verdict: 'answered', evidence: [firstTicket], scope: 'trust-me', next_check: 'deliver' })
     },
     ctx => { seen.push(latest(ctx)); return stop },
   ])
@@ -539,18 +640,77 @@ test('different consultation tickets are isolated; unreferenced conclusions neve
   assert.doesNotMatch(firstRead, /private-first-answer/)
   assert.doesNotMatch(seen[1]!, /trust-me/)
   assert.match(seen[1]!, /rejected_advice/)
+  assert.ok(!result.decisions.some(d => d.reason === 'correct_evidence'))
   assert.equal(result.decisions.filter(d => d.event === 'session' && d.role === 'oracle').length, 2)
   assert.equal(result.decisions.filter(d => d.event === 'prediction').length, 0)
 })
 
-test('a filled window rebuilds developer context without restoring write access or spending the verification reserve', async t => {
+test('a compiler-only commission can fix file citations once without new tools, quota or session', async t => {
+  const { faux, run } = await fixture(t, 'repair', { oracleTokens: 2048 })
+  let ticket: any, corrected: any, returned: any
+  const tools: string[][] = []
+  const advice = { verdict: 'answered', scope: 'failed compilation', next_check: 'check API', finding: 'see sources/main.py:2' }
+  faux.setResponses([...initial('BAD_CALL'), consult,
+    ctx => {
+      ticket = JSON.parse(lastBody(ctx).split('\n').at(-2)!)
+      tools.push(getCurrentTools(ctx.messages).map(t => t.name))
+      return json({ ...advice, evidence: [ticket.facts.id, 'sources/main.py:2'] })
+    },
+    ctx => {
+      corrected = JSON.parse(lastBody(ctx).split('\n').at(-1)!)
+      tools.push(getCurrentTools(ctx.messages).map(t => t.name))
+      return json({ ...advice, evidence: [ticket.facts.id] })
+    },
+    ctx => { returned = JSON.parse(lastBody(ctx).split('\n').at(-2)!); return edit('BAD_CALL', 'FIXED') }, submit])
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  assert.equal(ticket.diagnostic_build, false)
+  assert.deepEqual(tools, [['read', 'lookup', 'evidence'], []])
+  assert.deepEqual(corrected.invalid, ['sources/main.py:2'])
+  assert.ok(corrected.allowed.includes(ticket.facts.id))
+  assert.equal(returned.consultation.verdict, 'answered')
+  assert.deepEqual(returned.consultation.evidence, [ticket.facts.id])
+  const calls = result.decisions.filter(d => d.event === 'model_request' && d.role === 'oracle')
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0].sessions.oracle, calls[1].sessions.oracle)
+  assert.equal(calls[1].request.generation, 2048 - calls[0].request.spent)
+  const record = await parse(join(result.directory, 'records', ticket.id + '.json'))
+  assert.deepEqual(record.commission.correction.invalid, corrected.invalid)
+  assert.equal(record.stale, false)
+})
+
+for (const retry of ['unknown ID', 'malformed JSON']) {
+  test('an unsuccessful evidence correction yields unresolved advice: ' + retry, async t => {
+    const { faux, run } = await fixture(t)
+    const reply = { verdict: 'narrowed', evidence: [], scope: 'not supported', next_check: 'unsupported action' }
+    let brief = ''
+    faux.setResponses([consult, json(reply), retry === 'unknown ID' ? json({ ...reply, evidence: ['guess'] }) : fauxAssistantMessage('{'),
+      ctx => { brief = lastBody(ctx); return stop }])
+    const result = await run()
+    assert.equal(result.state.reason, 'no_verifiable_solution', result.details)
+    assert.equal(result.decisions.filter(d => d.event === 'model_request' && d.role === 'oracle').length, 2)
+    assert.match(brief, /rejected_advice/)
+    assert.doesNotMatch(brief, /unsupported action/)
+    assert.equal(JSON.parse(brief.split('\n').at(-2)!).consultation.verdict, 'unresolved')
+  })
+}
+
+test('Pi compacts a split tool turn in place without restoring write access or spending the verification reserve', async t => {
   const { faux, run, kb, workspace } = await fixture(t, 'window', { window: 19000, generation: 1024, oracleExperiments: 2 })
   await writeFile(join(workspace, 'definition.json'), JSON.stringify({ name: 'Toy', reference: 'def run(x): return x + 1' }) + ' '.repeat(70000))
   const log: string[] = []
   faux.setResponses([
-    ...initial('ASYNC_BAD'), tool('read', { path: 'definition.json', limit: 65536 }),
-    tool('read', { path: 'definition.json', limit: 65536 }),
-    ctx => { log.push(latest(ctx)); return edit('ASYNC_BAD', 'SHOULD_FAIL') },
+    ...initial('ASYNC_BAD'), tool('read', { path: 'definition.json', limit: 32000 }),
+    tool('read', { path: 'definition.json', offset: 32000, limit: 26000 }),
+    (_ctx, options) => {
+      assert.equal(options?.cacheRetention, 'none')
+      return fauxAssistantMessage('History summary: edited ASYNC_BAD.')
+    },
+    (_ctx, options) => {
+      assert.equal(options?.cacheRetention, 'none')
+      return fauxAssistantMessage('Turn summary: conflict on case-038.')
+    },
+    ctx => { log.push(JSON.stringify(ctx.messages)); return edit('ASYNC_BAD', 'SHOULD_FAIL') },
     ctx => { log.push(latest(ctx)); return consult },
     comparison(8),
     ctx => {
@@ -560,15 +720,22 @@ test('a filled window rebuilds developer context without restoring write access 
     edit('ASYNC_BAD', 'STILL_LOCKED'), stop,
   ])
   const result = await run()
-  const resets = result.decisions.filter(d => d.event === 'session' && d.role === 'developer')
-  assert.equal(resets.length, 3, result.details)
-  for (const i of [1, 2]) {
-    assert.equal(resets[i].reason, 'window')
-    assert.equal(resets[i].after.paused, true)
-    assert.ok(resets[i].budget.tokens < resets[i - 1].budget.tokens)
-  }
-  assert.match(log[0]!, /counterexamples.*case-038/)
-  assert.match(log[0]!, /ASYNC_BAD/)
+  assert.equal(result.decisions.filter(d => d.event === 'session' && d.role === 'developer').length, 1, result.details)
+  const requests = result.decisions.filter(d => d.event === 'model_request')
+  assert.equal(requests.length, faux.state.callCount)
+  const summaries = requests.filter(r => r.compaction === 'threshold')
+  assert.equal(summaries.length, 2, result.details)
+  assert.ok(summaries.every(r => r.before.paused && r.request.output > 0))
+  const file = SessionManager.findById(workspace, result.sessions.developer!, join(result.directory, '../sessions'))
+  const entries = await lines(file!)
+  const assistants = entries.filter(e => e.message?.role === 'assistant')
+  assert.equal(assistants.length, 9)
+  const compacted = entries.filter(e => e.type === 'compaction')
+  assert.equal(compacted.length, 1)
+  assert.equal(compacted[0].usage.output, summaries[0].request.output + summaries[1].request.output)
+  assert.equal(result.state.budget.tokens, 4_000_000 - requests.reduce((n, r) => n + r.request.output, 0))
+  assert.match(log[0]!, /History summary: edited ASYNC_BAD/)
+  assert.match(log[0]!, /Turn summary: conflict on case-038/)
   assert.match(log[1]!, /paused/)
   assert.match(log[2]!, /commission experiment limit/)
   assert.equal(result.state.paused, true)
@@ -578,6 +745,51 @@ test('a filled window rebuilds developer context without restoring write access 
   assert.equal(refused.before.budget.builds, refused.after.budget.builds)
   assert.ok(!(await lines(join(kb, 'executions.jsonl'))).some(e => e.traces.includes('/compare-')))
   assert.equal(await readFile(join(workspace, 'sources/main.py'), 'utf8'), source('ASYNC_BAD'))
+})
+
+test('Pi retries a provider overflow in the same session after summarizing the failed build', async t => {
+  const { faux, run, workspace } = await fixture(t, 'repair', { window: 20000, generation: 1024 })
+  // Give Pi a cut point before the compiler response without crossing its proactive threshold.
+  await writeFile(join(workspace, 'definition.json'), JSON.stringify({ name: 'Toy', reference: 'def run(x): return x + 1' }) + ' '.repeat(24000))
+  let recovered = ''
+  faux.setResponses([tool('read', { path: 'definition.json', limit: 24000 }), ...initial('BAD_CALL'),
+    () => fauxAssistantMessage('', { stopReason: 'error', errorMessage: 'context window exceeded' }),
+    (_ctx, options) => {
+      assert.equal(options?.cacheRetention, 'none')
+      return fauxAssistantMessage('Recovered summary: implementing Toy.')
+    },
+    ctx => { recovered = JSON.stringify(ctx.messages); return edit('BAD_CALL', 'FIXED') }, submit])
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  assert.match(recovered, /Recovered summary/)
+  assert.match(recovered, /no matching function/)
+  assert.equal(result.decisions.filter(d => d.compaction === 'overflow').length, 1)
+  assert.equal(result.decisions.filter(d => d.event === 'session').length, 1)
+})
+
+for (const tokens of [64, 256]) {
+  test(`a length stop is distinguished from a service failure with ${tokens} tokens`, async t => {
+    const { faux, run } = await fixture(t, 'repair', { tokens, generation: 64 })
+    faux.setResponses([fauxAssistantMessage('x'.repeat(256), { stopReason: 'length' })])
+    const result = await run()
+    assert.equal(result.status, 'failed', result.details)
+    assert.equal(result.state.reason, tokens === 64 ? 'budget_exhausted' : 'generation_truncated')
+    assert.equal(result.state.budget.tokens, tokens - 64)
+    assert.equal(faux.state.callCount, 1)
+  })
+}
+
+test('a length-truncated write is not executed and Pi can retry with the remaining budget', async t => {
+  const { run, faux, workspace } = await fixture(t)
+  const write = fauxToolCall('write', { path: 'sources/partial.cpp', content: 'incomplete' })
+  let feedback = ''
+  faux.setResponses([fauxAssistantMessage(write, { stopReason: 'length' }),
+    ctx => { feedback = lastBody(ctx, 'toolResult'); return initial('OK')[0]! }, ...initial('OK').slice(1)])
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  assert.match(feedback, /truncated/)
+  await assert.rejects(stat(join(workspace, 'sources/partial.cpp')), /ENOENT/)
+  assert.ok(result.decisions.some(d => d.event === 'denied' && d.name === 'write'))
 })
 
 test('an oversized specification is paged on window rebuild and remains available as a role-scoped original', async t => {
@@ -592,10 +804,9 @@ test('an oversized specification is paged on window rebuild and remains availabl
     ctx => {
       prompt = lastBody(ctx)
       original = JSON.parse(prompt.split('\n').at(-2)!).original_brief
-      return tool('evidence', { id: original, offset: 63000, limit: 10000 })
+      return tool('evidence', { id: original, offset: 63000, limit: 16000 })
     },
-    ctx => { page = lastBody(ctx); return plan },
-    stop,
+    ctx => { page = lastBody(ctx); return stop },
   ])
   const result = await run()
   assert.equal(result.state.reason, 'no_verifiable_solution', result.details)
@@ -715,7 +926,7 @@ async function streamingLauncher(t: TestContext, scenario: 'success' | 'retry_bu
       tool_calls: [{ index: 0, id: 'write' + i, type: 'function', function: { name: 'write', arguments: JSON.stringify({ path, content }) } }],
     })
     const delta = [
-      { content: 'invalid json' }, { content: JSON.stringify({ algorithm: 'vector', precision: 'fp32', tiling: 'same size' }) },
+      { content: 'invalid json' },
       write('solution_spec.json', JSON.stringify(spec)), write('sources/main.py', source('OK')),
       { content: '{"action":"submit"}' },
     ][i - 1] ?? { content: '{"action":"stop"}' }
@@ -741,6 +952,7 @@ async function streamingLauncher(t: TestContext, scenario: 'success' | 'retry_bu
   const output = join(root, 'launcher')
   const budget = join(root, 'limits.json')
   await writeFile(budget, JSON.stringify({ window: 16384, generation: 2048,
+    ...(scenario === 'render' ? { thinkingTokens: 1024 } : {}),
     ...(scenario === 'retry_budget' ? { tokens: 40 } : {}) }))
   const args = [join(repository, 'src/workflow/run_operator.sh'), workspace, kb, '--workflow', 'controlled',
     '--python', pythonBin, '--operator-output-dir', output, '--run-id', 'stream', '--target-soc', 'Ascend910B',
@@ -755,10 +967,11 @@ async function streamingLauncher(t: TestContext, scenario: 'success' | 'retry_bu
 test('launcher and local streaming endpoint: Qwen fields, replay, tool definitions, JSON retry and token usage cross the wire', async t => {
   const { snapshot, calls, tokenized, command, output } = await streamingLauncher(t, 'success')
   assert.equal(snapshot.status, 'complete', JSON.stringify([snapshot.state.controlled, command.stderr]))
-  assert.equal(calls.length, 5)
+  assert.equal(calls.length, 4)
   assert.equal(tokenized.length, calls.length)
   for (const [index, payload] of calls.entries()) {
     assert.equal(payload.max_tokens, 2048)
+    assert.equal(payload.thinking_token_budget, undefined)
     assert.equal(payload.reasoning_effort, 'xhigh')
     assert.equal(payload.chat_template_kwargs.enable_thinking, true)
     assert.equal(payload.chat_template_kwargs.preserve_thinking, true)
@@ -768,12 +981,12 @@ test('launcher and local streaming endpoint: Qwen fields, replay, tool definitio
     assert.deepEqual(payload.tools, tokenized[index].tools)
     assert.deepEqual(payload.chat_template_kwargs, tokenized[index].chat_template_kwargs)
     assert.doesNotMatch(JSON.stringify(payload), /PRIVATE_PRIOR_ARTIFACT/)
-    assert.deepEqual(payload.tools.map((t: any) => t.function.name), roleTools.developer)
+    assert.deepEqual(payload.tools.map((t: any) => t.function.name), ['read', 'write', 'edit', 'lookup', 'evidence'])
   }
   assert.ok(calls[1].messages.some((m: any) => m.reasoning_content === 'fixture-marker-1'))
-  assert.ok(calls[4].messages.some((m: any) => m.reasoning_content === 'fixture-marker-4'))
-  assert.ok(calls[4].messages.some((m: any) => m.role === 'tool' && m.content.includes('solution_spec.json')))
-  assert.equal(snapshot.state.controlled.budget.tokens, 4_000_000 - 40 * 5)
+  assert.ok(calls[3].messages.some((m: any) => m.reasoning_content === 'fixture-marker-3'))
+  assert.ok(calls[3].messages.some((m: any) => m.role === 'tool' && m.content.includes('solution_spec.json')))
+  assert.equal(snapshot.state.controlled.budget.tokens, 4_000_000 - 40 * 4)
   await assert.rejects(stat(join(output, 'workspace/history.md')), /ENOENT/)
 })
 
@@ -781,12 +994,13 @@ test('a strict tokenizer can use full chat rendering without losing tools, templ
   const { snapshot, calls, tokenized, rendered } = await streamingLauncher(t, 'render')
   assert.equal(snapshot.status, 'complete', JSON.stringify(snapshot.state.controlled))
   assert.equal(tokenized.length, 1)
-  assert.equal(rendered.length, 5)
+  assert.equal(rendered.length, 4)
   assert.deepEqual(rendered, calls)
+  assert.ok(calls.every(p => p.thinking_token_budget === 1024 && p.max_tokens === 2048))
   assert.ok(calls.every(p => p.tools.length && p.reasoning_effort === undefined &&
     p.chat_template_kwargs.reasoning_effort === 'xhigh' && p.chat_template_kwargs.preserve_thinking))
-  assert.ok(calls[4].messages.some((m: any) => m.reasoning_content === 'fixture-marker-4'))
-  assert.equal(snapshot.state.controlled.budget.tokens, 4_000_000 - 40 * 5)
+  assert.ok(calls[3].messages.some((m: any) => m.reasoning_content === 'fixture-marker-3'))
+  assert.equal(snapshot.state.controlled.budget.tokens, 4_000_000 - 40 * 4)
 })
 
 test('a JSON correction stops before transmission after the last generated token is spent', async t => {
@@ -800,7 +1014,7 @@ test('a JSON correction stops before transmission after the last generated token
   await assert.rejects(stat(join(output, 'workspace/solution.json')), /ENOENT/)
 })
 
-test('a real provider without a tokenizer is blocked before any generation or write', async t => {
+test('a real provider without a tokenizer is blocked before any generation or publication', async t => {
   const { snapshot, calls, tokenized, output } = await streamingLauncher(t, 'missing_tokenizer')
   assert.equal(snapshot.status, 'blocked', JSON.stringify(snapshot.state.controlled))
   assert.match(snapshot.state.controlled.recovery, /tokenize HTTP 404/)
@@ -810,13 +1024,14 @@ test('a real provider without a tokenizer is blocked before any generation or wr
 })
 
 test('missing or blocked device detection cannot be overwritten by configuration', async t => {
-  const { run, faux, kb } = await fixture(t)
+  const { run, faux, kb, workspace } = await fixture(t)
   await writeFile(join(kb, '.venv/bin/python'), '#!/bin/sh\necho False\n')
   const result = await run()
   assert.equal(result.status, 'blocked', result.details)
   assert.equal(result.state.reason, 'runtime_unavailable')
   assert.equal((await parse(join(result.directory, '../state.json'))).state.phase_1_5_operator_runtime_configure.configuration_status, 'ready')
   assert.equal(faux.state.callCount, 0)
+  await assert.rejects(stat(join(workspace, 'solution_spec.json')), /ENOENT/)
 })
 
 test('a new baseline with different input fingerprints remains blocked', async t => {
@@ -996,22 +1211,46 @@ test('release checks reject a single pair, another hash, a wrong repair directio
   assert.equal(await readFile(join(workspace, 'sources/main.py'), 'utf8'), source('ASYNC_BAD'))
 })
 
-test('planning consults can cite KB results and return to planning without granting edits', async t => {
+test('a pre-edit consultation can cite a deduplicated lookup and return to the same developer', async t => {
   const { run, faux } = await fixture(t)
   let advice: any
+  let id = ''
+  let repeated: any
+  const query = tool('lookup', { mode: 'symbol', query: 'SetHF32' })
   faux.setResponses([
     json({ action: 'consult', question: 'Is HF32 viable?', criterion: 'Check the CANN signature' }),
-    tool('lookup', { mode: 'symbol', query: 'SetHF32' }),
-    ctx => json({ verdict: 'narrowed', evidence: [JSON.parse(lastBody(ctx)).id], scope: 'plan', next_check: 'check target headers' }),
-    ctx => { advice = JSON.parse(lastBody(ctx).split('\n').at(-2)!); return plan },
+    query, ctx => { id = JSON.parse(lastBody(ctx)).id; return query },
+    ctx => { repeated = JSON.parse(lastBody(ctx, 'toolResult')); return tool('evidence', { id: repeated.id }) },
+    ctx => json({ verdict: 'narrowed', evidence: [id], scope: JSON.parse(lastBody(ctx, 'toolResult')).query, next_check: 'check target headers' }),
+    ctx => { advice = JSON.parse(lastBody(ctx).split('\n').at(-2)!); return initial('OK')[0]! },
     ...initial('OK').slice(1),
   ])
   const result = await run()
   assert.equal(result.status, 'complete', result.details)
-  assert.equal(advice.route, 'plan')
-  assert.equal(advice.can_edit, false)
+  assert.equal(advice.route, 'develop')
+  assert.equal(advice.can_edit, true)
+  assert.equal(repeated.id, id)
+  assert.equal(repeated.results, undefined)
+  assert.equal(advice.consultation.scope, 'SetHF32')
   assert.match(advice.consultation.evidence[0], /^lookup-/)
   assert.equal(result.decisions.filter(d => d.event === 'session' && d.role === 'developer').length, 1)
+})
+
+test('identical measurements do not extend an investigation just because their IDs or predictions change', async t => {
+  const { run, faux } = await fixture(t)
+  const probe = (n: number) => tool('oracle_probe', { uuids: ['case-038'], prediction: 'test ' + n, falsifier: 'singleton fails' })
+  let handoff: any
+  faux.setResponses([...initial('NEW_BAD'), consult, probe(1), probe(2), probe(3),
+    tool('read', { path: 'sources/main.py' }), probe(4), probe(5), probe(6), probe(7),
+    ctx => { handoff = JSON.parse(lastBody(ctx).split('\n').at(-2)!); return edit('NEW_BAD', 'FIXED') }, submit])
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  assert.equal(handoff.consultation.verdict, 'unresolved')
+  assert.equal(handoff.reason, 'investigation_stalled')
+  const turns = result.decisions.filter(d => d.event === 'tool_turn' && d.role === 'oracle')
+  assert.deepEqual(turns.map(d => d.idle_turns), [0, 1, 2, 0, 1, 2, 3, 4])
+  assert.equal(turns[2].signal, 'conclude')
+  assert.equal(result.decisions.filter(d => d.event === 'oracle_probe').length, 7)
 })
 
 test('oracle can reduce a sequence and mark a single input, without turning diagnostic passes into unlocks', async t => {
@@ -1051,7 +1290,7 @@ test('a stuck pause commissions one investigation and still requires a real cont
 
 test('three changing failure sets without progress trigger investigation with earlier attempts', async t => {
   const { run, faux } = await fixture(t)
-  const both = json({ action: 'submit', branches: [branch, { ...branch, value: 39 }] })
+  const both = json({ action: 'submit', summary: 'split at two sizes', branches: [branch, { ...branch, value: 39 }] })
   let ticket: any
   faux.setResponses([...initial('NEW_BAD').slice(0, -1), both, edit('NEW_BAD', 'ALTERNATIVE'), both,
     edit('ALTERNATIVE', 'NEW_BAD ALTERNATIVE'), both,
@@ -1062,7 +1301,8 @@ test('three changing failure sets without progress trigger investigation with ea
   const result = await run()
   assert.equal(result.status, 'complete', result.details)
   assert.equal(ticket.trigger, 'drifting_failures')
-  assert.equal(ticket.plan.tiling, 'shared contract')
+  assert.equal(ticket.submission.summary, 'split at two sizes')
+  assert.deepEqual(ticket.submission.branches, [branch, { ...branch, value: 39 }])
   assert.match(ticket.prior_attempts[0].failure, /case-038/)
   assert.match(ticket.prior_attempts[1].failure, /case-039/)
   assert.ok(ticket.prior_attempts.every((f: any) => !ticket.evidence.includes(f.version)))
@@ -1122,12 +1362,17 @@ test('alternating regressions commission an investigation without revoking edits
 
 test('an algorithm change while paused rebuilds developer chat but does not release the lock', async t => {
   const { run, faux, workspace } = await fixture(t)
-  faux.setResponses([...initial('ASYNC_BAD'), json({ action: 'replan', reason: 'different layout' }), plan,
-    edit('ASYNC_BAD', 'SHOULD_FAIL'), stop])
+  let handoff: any
+  faux.setResponses([...initial('ASYNC_BAD'), json({ action: 'replan', reason: 'different layout' }),
+    ctx => { handoff = JSON.parse(lastBody(ctx).split('\n').at(-2)!); return edit('ASYNC_BAD', 'SHOULD_FAIL') }, stop])
   const result = await run()
   assert.equal(result.status, 'failed', result.details)
   const next = result.decisions.find(d => d.event === 'session' && d.reason === 'algorithm-2')
   assert.ok(next.after.paused)
+  assert.equal(handoff.route, 'develop')
+  assert.equal(handoff.observations.algorithm_change, 'different layout')
+  assert.equal(handoff.sources['sources/main.py'], source('ASYNC_BAD'))
+  assert.ok(handoff.knowledge.cards.length)
   assert.equal(await readFile(join(workspace, 'sources/main.py'), 'utf8'), source('ASYNC_BAD'))
   assert.equal(result.state.paused, true)
 })
@@ -1151,17 +1396,40 @@ test('an incompatible rollback reopens a fresh conversation and requires new eva
   await controller.closeChat('fixture')
 })
 
+test('a source edit drops diagnostic tools immediately, even for a queued replay in the same turn', async t => {
+  const { faux, run } = await fixture(t)
+  const tools: string[][] = []
+  faux.setResponses([...initial('NEW_BAD'),
+    ctx => {
+      tools.push(getCurrentTools(ctx.messages).map(t => t.name))
+      return fauxAssistantMessage([
+        fauxToolCall('edit', { path: 'sources/main.py', oldText: 'NEW_BAD', newText: 'FIXED' }),
+        fauxToolCall('replay', { uuid: 'case-038', sync: 'blocking' }),
+      ], { stopReason: 'toolUse' })
+    },
+    ctx => { tools.push(getCurrentTools(ctx.messages).map(t => t.name)); return submit },
+  ])
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  assert.ok(tools[0]!.includes('replay') && tools[0]!.includes('compare_runs'))
+  assert.deepEqual(tools[1], ['read', 'write', 'edit', 'lookup', 'evidence'])
+  assert.match(result.decisions.find(d => d.event === 'denied' && d.name === 'replay').reason, /No diagnostic build/)
+  assert.ok(!result.decisions.some(d => d.event === 'tool' && d.name === 'replay'))
+})
+
 for (const trigger of ['replay', 'compare_runs', 'oracle']) {
   test('opposing evidence from ' + trigger + ' pauses edits before the next tool', async t => {
     const { faux, workspace, run } = await fixture(t, 'explicit')
+    let tools: string[] = []
     const experiment = trigger === 'replay' ? tool('replay', { uuid: 'case-038', sync: 'blocking' }) : comparison()
     faux.setResponses([...initial('ASYNC_BAD'),
       ...(trigger === 'oracle' ? [consult, experiment,
         json({ verdict: 'unresolved', evidence: [], scope: 'one case', next_check: 'inspect comparison' })] : [experiment]),
-      edit('ASYNC_BAD', 'BYPASS'), submit, stop])
+      ctx => { tools = getCurrentTools(ctx.messages).map(t => t.name); return edit('ASYNC_BAD', 'BYPASS') }, submit, stop])
     const result = await run()
     const event = result.decisions.find(d => d.event === 'tool' && d.name === (trigger === 'replay' ? trigger : 'compare_runs'))
     assert.ok(!event.before.paused && event.after.paused, result.details)
+    assert.deepEqual(tools, ['read', 'lookup', 'evidence', 'replay', 'compare_runs'])
     assert.equal(event.after.pause.uuid, 'case-038')
     assert.equal(event.after.pause.evidence.length, 2)
     assert.ok(result.decisions.some(d => d.event === 'denied' && d.name === 'edit' && d.before.paused))
@@ -1285,6 +1553,7 @@ test('a consultation after an edit cannot cite evaluations of the previous snaps
   assert.ok(!ticket.includes(evaluation))
   assert.doesNotMatch(ticket, /Trace original: mismatch/)
   assert.doesNotMatch(reply, /stale-conclusion/)
+  assert.ok(!result.decisions.some(d => d.reason === 'correct_evidence'))
   assert.ok(result.decisions.some(d => d.reason === 'rejected_advice'))
 })
 

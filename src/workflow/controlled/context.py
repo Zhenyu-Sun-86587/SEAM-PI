@@ -1,14 +1,15 @@
-"""Task cards, pinned knowledge lookups and branch-aware diagnostic selection."""
+"""Deterministic task preparation and branch-aware diagnostic selection."""
 from __future__ import annotations
 
 import ast
 import json
+import math
 import operator
 import os
 import re
-import sqlite3
 import subprocess
 import sys
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -18,28 +19,37 @@ from scripts import query_kb
 from workflow.operator_benchmark import detect_operator_runtime
 
 from .artifacts import PUBLIC, read, save
+from .knowledge import collect_knowledge, pin_index
 
 _FAMILIES = {
     "bmm": "Matmul", "matmul": "Matmul", "mm": "Matmul", "addmm": "Matmul",
     "linear": "Matmul", "sum": "ReduceSum", "mean": "ReduceMean", "amax": "ReduceMax",
-    "max": "ReduceMax", "softmax": "Softmax", "gelu": "Gelu", "layer_norm": "LayerNorm",
+    "max": "ReduceMax", "min": "ReduceMin", "softmax": "SoftMax", "gelu": "Gelu",
+    "layer_norm": "LayerNorm", "group_norm": "GroupNorm", "rms_norm": "RmsNorm",
+    "abs": "Abs", "add": "Add", "mul": "Mul", "sub": "Sub", "div": "Div", "exp": "Exp",
+    "sqrt": "Sqrt", "rsqrt": "Rsqrt", "pow": "Power", "sin": "Sin", "cos": "Cos",
+    "relu": "Relu", "silu": "Silu", "sigmoid": "Sigmoid", "tanh": "Tanh", "round": "Cast",
+    "topk": "TopK", "sort": "Sort", "argsort": "Sort", "where": "Select",
+    "gather": "Gather", "index_select": "Gather", "scatter_add": "Scatter",
+    "index_put_": "Scatter", "scatter_": "Scatter", "cumsum": "CumSum", "cat": "Concat",
+    "maximum": "Max", "minimum": "Min", "permute": "Transpose", "expand": "Broadcast",
+    "Conv2d": "Conv2dParams", "Conv3d": "Conv3DTiling", "npu_dynamic_quant": "AscendQuant",
 }
 
 
 def _operations(reference: str) -> list[str]:
+    """Extract retrieval hints from run, not input generation or the benchmark title."""
     try:
         tree = ast.parse(reference)
-        names = [
-            ast.unparse(node.func).split(".")[-1]
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-        ]
-        if any(isinstance(node, ast.MatMult) for node in ast.walk(tree)):
+        run = next((fn for fn in tree.body
+                    if isinstance(fn, ast.FunctionDef) and fn.name == "run"), tree)
+        names = [node.func.attr for node in ast.walk(run)
+                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)]
+        if any(isinstance(node, ast.MatMult) for node in ast.walk(run)):
             names.append("matmul")
     except SyntaxError:
         names = re.findall(r"torch\.(\w+)\(", reference)
-    return list(dict.fromkeys([_FAMILIES[n] for n in names if n in _FAMILIES]
-                              + [n for n in names if n not in _FAMILIES and n.isidentifier()]))
+    return list(dict.fromkeys(_FAMILIES[n] for n in names if n in _FAMILIES))
 
 
 def _matrix_operands(reference: str) -> tuple | None:
@@ -110,14 +120,19 @@ def _matrix_dimensions(inputs: dict, matrix: tuple) -> dict:
 def _case(definition: dict, row: dict, matrix: tuple | None = None) -> dict:
     axes = row.get("axes") or {}
     inputs = {}
+    supplied = row.get("inputs") or {}
     for name, spec in (definition.get("inputs") or {}).items():
         if isinstance(spec, dict):
             inputs[name] = dict(spec)
-    for name, spec in (row.get("inputs") or {}).items():
-        inputs[name] = {
-            **inputs.get(name, {}),
-            **(spec if isinstance(spec, dict) else {"value": spec}),
-        }
+            if (name not in supplied and spec.get("shape") is None and spec.get("dtype") is None
+                    and "type" not in spec and "value" not in spec):
+                inputs[name].update(omitted=True, value=None)
+    for name, spec in supplied.items():
+        override = spec if isinstance(spec, dict) else {"value": spec}
+        # A null RandomInput override inherits the public definition's dtype or shape.
+        inputs.setdefault(name, {}).update(
+            (k, v) for k, v in override.items() if v is not None or k not in {"dtype", "shape"}
+        )
     for spec in inputs.values():
         if isinstance(spec.get("shape"), list):
             spec["shape"] = [axes.get(d, d) if isinstance(d, str) else d for d in spec["shape"]]
@@ -126,6 +141,64 @@ def _case(definition: dict, row: dict, matrix: tuple | None = None) -> dict:
         **(_matrix_dimensions(inputs, matrix) if matrix else {}),
         "tolerance": row.get("tolerance", definition.get("tolerance")),
         "original": row,
+    }
+
+
+def _profile(cases: dict) -> dict:
+    """Keep dtype/rank combinations intact; per-axis extrema need not co-occur."""
+    axes = defaultdict(list)
+    groups = defaultdict(list)
+    omitted = Counter()
+    tolerances = Counter()
+    for uuid, case in cases.items():
+        tolerances[json.dumps(case["tolerance"], sort_keys=True)] += 1
+        for axis, value in {**case.get("derived_axes", {}), **case["axes"]}.items():
+            if type(value) in (int, float):
+                axes[axis].append(value)
+        for name, spec in case["inputs"].items():
+            if spec.get("omitted"):
+                omitted[name] += 1
+                continue
+            kind = spec.get("type") or ("scalar" if "value" in spec else "tensor")
+            shape = spec.get("shape")
+            rank = len(shape) if isinstance(shape, list) else None
+            layout = spec.get("layout") or spec.get("format")
+            groups[name, kind, spec.get("dtype"), rank, layout].append((uuid, spec))
+
+    inputs = defaultdict(list)
+    widths = {"float32": 4, "float16": 2, "bfloat16": 2, "int64": 8, "int32": 4, "int8": 1,
+              "bool": 1}
+    for (name, kind, dtype, rank, layout), rows in groups.items():
+        group = {"type": kind, "count": len(rows), "example": rows[0][0]}
+        if dtype:
+            group["dtype"] = dtype
+        if layout:
+            group["layout"] = layout
+        if rank is not None:
+            group["rank"] = rank
+            shapes = [s["shape"] for _, s in rows]
+            if all(type(d) is int for shape in shapes for d in shape):
+                group["dimension_ranges"] = [[min(d), max(d)] for d in zip(*shapes)]
+                sizes = [math.prod(shape) for shape in shapes]
+                group["numel"] = [min(sizes), max(sizes)]
+                group["boundary_uuids"] = [rows[sizes.index(n)][0] for n in group["numel"]]
+                if rank and dtype in widths:
+                    group["last_dim_not_32B"] = sum(
+                        shape[-1] * widths[dtype] % 32 != 0 for shape in shapes
+                    )
+        if kind == "scalar":
+            values = list(dict.fromkeys(json.dumps(s["value"]) for _, s in rows))
+            group.update(distinct=len(values), values=[json.loads(v) for v in values[:8]])
+            numbers = [s["value"] for _, s in rows if type(s["value"]) in (int, float)]
+            if len(numbers) == len(rows):
+                group["value_range"] = [min(numbers), max(numbers)]
+        if kind == "tensor_list":
+            group["list_lengths"] = sorted({len(s["shapes"]) for _, s in rows})
+        inputs[name].append(group)
+    return {
+        "workloads": len(cases), "inputs": dict(inputs), "omitted": dict(omitted),
+        "axis_ranges": {k: [min(v), max(v)] for k, v in axes.items()},
+        "tolerances": [{"override": json.loads(k), "count": n} for k, n in tolerances.items()],
     }
 
 
@@ -145,80 +218,17 @@ def task_card(task: Path, definition: dict, constraints: str) -> dict:
     if not cases:
         raise ValueError("empty workload")
     inputs = [spec for case in cases.values() for spec in case["inputs"].values()]
+    config = read(task / "config.json")
     return {
         # JavaScript object keys can reorder numeric-looking UUIDs.
         "name": definition["name"], "definition": definition, "cases": cases, "order": list(cases),
+        "profile": _profile(cases), "config": config, "seed": config.get("seed"),
         "constraints": load_operator_constraints(constraints),
         "operations": _operations(definition["reference"]),
         "dtypes": sorted({str(s["dtype"]) for s in inputs if s.get("dtype")}),
         "layouts": sorted({str(s.get("layout") or s.get("format")) for s in inputs
                            if s.get("layout") or s.get("format")}),
-        "seed": read(task / "config.json").get("seed"),
     }
-
-
-def pin_index(db: Path) -> dict:
-    db = db.resolve()
-    query_kb.ensure_index(db)
-    exists = db.is_file()
-    version = None
-    if exists:
-        try:
-            connection = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
-            try:
-                row = connection.execute(
-                    "SELECT value FROM meta WHERE key = 'cann_version'"
-                ).fetchone()
-                version = row[0] if row else None
-            finally:
-                connection.close()
-        except sqlite3.Error:
-            pass  # The lookup reports the missing table and falls back to cards.
-    return {
-        "path": str(db), "exists": exists, "version": version, "cards_version": "Ascend C 8.3.RC1",
-    }
-
-
-def lookup(index: dict, mode: str, query: str, conditions: dict | None = None) -> dict:
-    query = query.strip()[:240]
-    db = Path(index["path"])
-    functions = {"symbol": query_kb.query_symbol, "example": query_kb.query_example,
-                 "search": query_kb.query_search, "error": query_kb.query_error}
-    if mode not in functions or not query:
-        raise ValueError("expected a symbol, example, search or error query")
-    try:
-        answer = functions[mode](db, query, limit=12 if mode == "symbol" else 4)
-    except (sqlite3.Error, IndexError, KeyError, ValueError) as exc:
-        answer = {"mode": mode, "query": query, "db_ready": False, "note": str(exc)}
-    if not answer.get("db_ready") or not (
-        answer.get("results") or answer.get("docs") or answer.get("symbols")
-    ):
-        answer["missing"] = mode if answer.get("db_ready") else "kb.sqlite"
-        answer["fallback_cards"] = query_kb.query_search(
-            Path(query_kb.DEFAULT_CARDS_DIR) / ".no-index", query, kind="docs", limit=2
-        )["docs"]
-        if not answer["fallback_cards"]:
-            answer["available_cards"] = [
-                p.name for p in sorted(query_kb.DEFAULT_CARDS_DIR.glob("*.md"))
-            ]
-            answer["card_match"] = False
-    answer.update(
-        version=index["version"],
-        cards_version=index["cards_version"],
-        conditions=conditions or {},
-        verify_against_target_headers=True,
-    )
-    return answer
-
-
-def collect_knowledge(card: dict, index: dict) -> list[dict]:
-    conditions = {key: card[key] for key in ("operations", "dtypes", "layouts")}
-    results = []
-    for name in (card["operations"] or [card["name"]])[:3]:
-        results.append(lookup(index, "example", name, conditions))
-        terms = " ".join([name, *card["dtypes"], *card["layouts"], "alignment", "sync"])
-        results.append(lookup(index, "search", terms, conditions))
-    return results
 
 
 def reference_sample(root: Path) -> dict:
@@ -257,7 +267,7 @@ def prepare(request: dict) -> dict:
     context = execution["scope"]["context"]
     if task.resolve() != Path(context["OPERATOR_TASK_DIR"]).resolve():
         raise ValueError("Controlled task must be the leased workspace")
-    if any(p.name not in PUBLIC for p in task.iterdir()):
+    if any(p.name not in PUBLIC or p.is_symlink() or not p.is_file() for p in task.iterdir()):
         raise ValueError("Controlled requires a fresh workspace with only public task inputs")
     ensure_task_config(task)
     definition = execution["scope"]["state"]["phase_0_operator_env_detect"]["definition"]
@@ -284,6 +294,46 @@ def prepare(request: dict) -> dict:
     report["task_card"] = str(root / "card.json")
     report["research"] = str(root / "research.json")
     report["index"] = read(root / "index.json")
+    # The shared detector's cann_version field is an installation path.
+    report["cann_version"] = report["index"]["target_version"] or "unknown"
+    target = {key: report.get(key) for key in (
+        "target_soc", "device_names", "device_count", "torch_version", "torch_npu_version",
+        "python_version", "cann_version", "warnings",
+    )}
+    report["target"] = target
+    if report["runtime_status"] == "blocked":
+        return report
+
+    def probe(command):
+        try:
+            output = subprocess.run(command, cwd=context["KERNELBENCH_ROOT"], timeout=15,
+                                    capture_output=True, text=True, check=False)
+            return output.stdout.strip() if output.returncode == 0 else ""
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+
+    for compiler in ("bisheng", "cmake"):
+        target[compiler] = probe([compiler, "--version"]).partition("\n")[0] or None
+    # These optional fields vary across torch_npu and KernelBench versions.
+    # Never substitute a handbook value for a hardware measurement.
+    facts = probe([report["python_executable"], "-c", """
+import json, torch
+from contextlib import suppress
+facts = {}
+with suppress(ImportError, AttributeError, RuntimeError):
+    props = torch.npu.get_device_properties(0)
+    fields = ('cube_core_num', 'vector_core_num', 'ai_core_num', 'ub_size', 'total_memory')
+    facts['device_0'] = {k: getattr(props, k) for k in fields if hasattr(props, k)}
+with suppress(ImportError):
+    from npu_kernelbench.data.workload import DTYPE_TOLERANCE_STANDARDS
+    facts['dtype_tolerance_standards'] = DTYPE_TOLERANCE_STANDARDS
+print(json.dumps(facts))
+"""])
+    if facts:
+        try:
+            target.update(json.loads(facts.splitlines()[-1]))
+        except (TypeError, ValueError):
+            pass
     return report
 
 

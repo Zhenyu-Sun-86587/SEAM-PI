@@ -373,11 +373,7 @@ def render(request):
     execution = request["execution"]
     scope = execution["scope"]
     phase = execution["phase"]
-    if phase.get("prompt_template") in {
-        "controlled_plan",
-        "controlled_develop",
-        "controlled_oracle",
-    }:
+    if phase.get("prompt_template") in {"controlled_develop", "controlled_oracle"}:
         # Only the host-selected briefing crosses the role boundary.
         brief = json.dumps(execution["input"]["brief"], ensure_ascii=False, separators=(",", ":"))
         return {"prompt": PromptLoader().load_prompt(phase["prompt_template"], {"brief": brief})}

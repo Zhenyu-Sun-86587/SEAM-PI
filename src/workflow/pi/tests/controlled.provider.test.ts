@@ -34,6 +34,52 @@ test('one oracle can use the full shared generation budget across long prompts a
   assert.equal(budget.remaining().oracleTokens, 0)
 })
 
+test('thinkingTokens is optional, and zero is a real vLLM Chat Completions budget', () => {
+  assert.equal(new TaskBudget().limits.thinkingTokens, null)
+  assert.equal(new TaskBudget({ thinkingTokens: null }).limits.thinkingTokens, null)
+  for (const thinkingTokens of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => new TaskBudget({ thinkingTokens }), /thinkingTokens/)
+  }
+  const { thinkingTokens } = new TaskBudget({ thinkingTokens: 0 }).limits
+  assert.deepEqual(controlledPayload({}, 8, 'template', thinkingTokens), {
+    max_tokens: 8, thinking_token_budget: 0,
+    chat_template_kwargs: { enable_thinking: true, preserve_thinking: true, reasoning_effort: 'xhigh' },
+  })
+})
+
+test('the requested thinking limit fits the measured window and oracle allowance without a second charge', async () => {
+  const budget = new TaskBudget({ tokens: 48000, generation: 32768, thinkingTokens: 1024, oracleTokens: 33000 })
+  const model = createFauxCore({ models: [{ id: 'qwen', contextWindow: 262144, maxTokens: 131072 }] }).getModel()
+  let window = 262144
+  let sent: Data = {}
+  const stream = budget.stream('oracle', {
+    model,
+    countPayload: async () => ({ tokens: 100, window, source: 'fixture' }),
+    streamFn: async (target, _, options) => {
+      sent = await options!.onPayload!({ thinking_token_budget: 99999 }, target) as Data
+      return createAssistantMessageEventStream()
+    },
+  })
+  for (const [size, generation, thinking, output] of [
+    [262144, 32768, 1024, 32000], [105, 5, 4, 5], [101, 1, 0, 1], [262144, 994, 993, 0],
+  ] as const) {
+    window = size
+    await stream(model, normalizeContext({ messages: [] }))
+    assert.equal(sent.max_tokens, generation)
+    assert.equal(sent.thinking_token_budget, thinking)
+    const message = fauxAssistantMessage('result')
+    message.usage = { ...message.usage, input: 100, output, reasoning: Math.min(output, thinking) }
+    const request = budget.settle(message)!
+    assert.equal(request.thinkingTokensRequested, thinking)
+    assert.equal(request.separateThinkingLimitSupported, null)
+    assert.equal(request.combinedGenerationLimit, true)
+    assert.equal(request.spent, output || generation)
+    assert.equal(budget.settle(message), undefined)
+  }
+  assert.equal(budget.remaining().tokens, 15000)
+  assert.equal(budget.remaining().oracleTokens, 0)
+})
+
 for (const replace of [false, true]) {
   test('Controlled chains the payload hook before counting a ' + (replace ? 'replacement' : 'mutation'), async () => {
     const budget = new TaskBudget({ generation: 100 })
@@ -61,7 +107,8 @@ for (const replace of [false, true]) {
         events.push('hook')
         assert.equal(target.id, model.id)
         const change = { model: model.id, messages: [{ role: 'user', content: 'updated' }], max_tokens: 9999,
-          chat_template_kwargs: { style: 'concise', enable_thinking: false, reasoning_effort: 'low' } }
+          max_completion_tokens: 9999, thinking_token_budget: 9999,
+          chat_template_kwargs: { style: 'concise', enable_thinking: false, reasoning_effort: 'low', thinking_token_budget: 99 } }
         if (replace) return Object.freeze(change)
         Object.assign(payload as Data, change)
       },
@@ -126,49 +173,64 @@ test('malformed counts, server errors and authentication errors never trigger a 
   assert.deepEqual(routes, replies.map(() => '/tokenize'))
 })
 
-for (const scenario of ['ok', 'mismatch', 'incompatible']) {
+for (const { scenario, ok, thinkingTokens, window = 512, maxTokens = 128, requested = thinkingTokens } of [
+  { scenario: 'ok', ok: true }, { scenario: 'thinking', ok: true, thinkingTokens: 64 },
+  { scenario: 'tight window', ok: true, thinkingTokens: 1024, window: 20, maxTokens: 17, requested: 16 },
+  { scenario: 'mismatch', ok: false }, { scenario: 'incompatible', ok: false },
+  { scenario: 'rejected thinking', ok: false, thinkingTokens: 64 },
+]) {
   test('model preflight checks the real Pi wire request and prompt usage: ' + scenario, async t => {
     const requests: { url: string; body: any }[] = []
     const url = await listen(t, createServer(async (req, res) => {
       let data = ''
       for await (const chunk of req) data += chunk
       requests.push({ url: req.url!, body: JSON.parse(data) })
-      if (scenario === 'incompatible') {
+      if (scenario === 'incompatible' || (scenario === 'rejected thinking' && req.url === '/v1/chat/completions')) {
         res.writeHead(400)
         return res.end('PRIVATE_SERVER_BODY')
       }
-      if (req.url === '/tokenize') return res.end(JSON.stringify({ tokens: [1, 2, 3], max_model_len: 512 }))
+      if (req.url === '/tokenize') return res.end(JSON.stringify({ tokens: [1, 2, 3], max_model_len: window }))
       if (req.url !== '/v1/chat/completions') { res.writeHead(404); return res.end() }
       res.writeHead(200, { 'Content-Type': 'text/event-stream' })
       const emit = (body: unknown) => res.write('data: ' + JSON.stringify(body) + '\n\n')
       emit({ choices: [{ index: 0, delta: { role: 'assistant', reasoning_content: 'PRIVATE_SERVER_BODY' } }] })
-      emit({ choices: [{ index: 0, delta: { content: 'OK' }, finish_reason: 'stop' }] })
-      const prompt_tokens = scenario === 'ok' ? 3 : 4
+      emit({ choices: [{ index: 0, delta: { content: 'PRIVATE_ANSWER' }, finish_reason: 'stop' }] })
+      const prompt_tokens = scenario === 'mismatch' ? 4 : 3
       emit({ choices: [], usage: { prompt_tokens, completion_tokens: 2, total_tokens: prompt_tokens + 2 } })
       res.end('data: [DONE]\n\n')
     }))
     const command = await promisify(execFile)(process.execPath, ['--import', 'tsx', 'scripts/check-controlled-model.ts'], {
       env: { ...process.env, SEAM_BASE_URL: url, SEAM_MODEL: 'test-qwen', SEAM_API_KEY_ENV: 'FIXTURE_KEY',
+        SEAM_CONTROLLED_THINKING_TOKENS: thinkingTokens?.toString(),
         FIXTURE_KEY: 'PRIVATE_TEST_SECRET', SEAM_CONTROLLED_EFFORT_FIELD: 'top-level', SEAM_CONTROLLED_TOKENIZER: 'auto' },
       timeout: 15000,
     }).catch(error => error)
     assert.doesNotMatch(command.stdout + command.stderr, /PRIVATE_/)
-    assert.equal(command.code ?? 0, scenario === 'ok' ? 0 : 1, command.stderr)
+    assert.equal(command.code ?? 0, ok ? 0 : 1, command.stderr)
     const outcome = JSON.parse(command.stdout || command.stderr)
-    assert.equal(outcome.ok, scenario === 'ok')
+    assert.equal(outcome.ok, ok)
     if (scenario === 'incompatible') {
       assert.deepEqual(requests.map(r => r.url), ['/tokenize', '/v1/chat/completions/render'])
       assert.match(outcome.error, /tokenize HTTP 400.*render HTTP 400/)
       return
     }
-    assert.equal(outcome.counted, 3)
-    assert.equal(outcome.thinking_received, true)
     assert.deepEqual(requests.map(r => r.url), ['/tokenize', '/v1/chat/completions'])
     const chat = requests[1]!.body
-    assert.equal(chat.max_tokens, 128)
+    assert.equal(chat.max_tokens, maxTokens)
+    assert.equal(chat.thinking_token_budget, requested)
+    assert.equal(chat.chat_template_kwargs.thinking_token_budget, undefined)
+    assert.equal(requests[0]!.body.thinking_token_budget, undefined)
     assert.equal(chat.tools[0].function.name, 'ping')
     assert.equal(chat.reasoning_effort, 'xhigh')
     assert.equal(chat.chat_template_kwargs.reasoning_effort, undefined)
     for (const key of ['messages', 'tools', 'chat_template_kwargs']) assert.deepEqual(chat[key], requests[0]!.body[key])
+    if (scenario === 'rejected thinking') {
+      assert.match(outcome.error, /Chat Completions HTTP 400.*thinking_token_budget/)
+      return
+    }
+    assert.equal(outcome.counted, 3)
+    assert.equal(outcome.thinking_received, true)
+    assert.equal(outcome.max_tokens, chat.max_tokens)
+    assert.equal(outcome.thinking_token_budget_requested, chat.thinking_token_budget)
   })
 }

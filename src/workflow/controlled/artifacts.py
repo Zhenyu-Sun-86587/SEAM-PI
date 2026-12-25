@@ -103,12 +103,25 @@ def _pack(directory: Path, constraints: str) -> dict:
     packed = pack_operator_solution(solution, directory)
     if not packed["packed"]:
         raise ValueError(str(packed["errors"]))
+    payload = read(solution)
+    method = payload["spec"]["build_method"]
+    native = [Path(s["path"]) for s in payload["sources"]
+              if Path(s["path"]).suffix in {".asc", ".cpp", ".cc", ".cxx"}]
+    if method not in ("cmake", "bisheng"):
+        raise ValueError(f"spec.build_method={method!r}: use 'cmake' for the split project "
+                         "or 'bisheng' for a standalone .asc file")
+    if method == "cmake" and len(native) == 1 and native[0].suffix == ".asc":
+        raise ValueError(f"Set spec.build_method='bisheng' for standalone {native[0]}. "
+                         "KernelBench generates CMakeLists.txt; adding your own won't fix this.")
+    unfinished = [s["path"] for s in payload["sources"] if "SEAM_TODO" in s["content"]]
+    if unfinished:
+        raise ValueError("Complete SEAM_TODO in " + ", ".join(f"sources/{p}" for p in unfinished))
     validated = validate_operator_artifact(solution, directory)
     if not validated["candidate_evaluable"]:
         raise ValueError(str(validated["errors"]))
     # Report the adapter's first syntax error with source and caret before
     # the shared API policy condenses parse failures to a single line.
-    for source in read(solution)["sources"]:
+    for source in payload["sources"]:
         if source["path"].endswith(".py"):
             compile(source["content"], "sources/" + source["path"], "exec", dont_inherit=True)
     policy = preflight_operator_sources(directory, constraints, solution=solution)

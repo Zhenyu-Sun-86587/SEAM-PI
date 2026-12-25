@@ -1,8 +1,10 @@
 import { mkdir, realpath } from 'node:fs/promises'
 import type { Agent, AgentEvent } from '@earendil-works/pi-agent-core'
-import { SessionManager } from '@earendil-works/pi-coding-agent'
+import { contentText, isContextOverflow } from '@earendil-works/pi-ai'
+import { AgentSession, SessionManager } from '@earendil-works/pi-coding-agent'
 import type { ContainerExecutionBackend } from './execution-backend.js'
-import { createPiAgent, promptAgent, type ControlledAgent, type PiModel } from './pi-agent.js'
+import type { ControlledTask } from './controlled/task.js'
+import { createControlledSession, createPiAgent, promptAgent, type PiModel } from './pi-agent.js'
 import type { Data, Execution, Result, Runtime } from './types.js'
 
 interface RuntimeOptions {
@@ -13,19 +15,14 @@ interface RuntimeOptions {
   lifecycle?: Record<string, string>
   resumeSessions?: Record<string, string>
   containerBackend?: ContainerExecutionBackend
-  controlled?: {
-    agent(role: string, model: PiModel): ControlledAgent
-    begin(execution: Execution): Execution
-    sessionKey(role: string): string
-    sessionChanged(role: string, session: string, reason: string): Promise<void>
-  }
+  controlled?: ControlledTask
   render(execution: Execution): Promise<string>
   onSessions?(): Promise<void>
   onEvents?(phase: string, events: readonly AgentEvent[]): Promise<string>
 }
 
 export class PiRuntime implements Runtime {
-  private readonly agents = new Map<string, Agent>()
+  private readonly agents = new Map<string, Agent | AgentSession>()
   private readonly identities = new Map<string, string>()
   private readonly sessionKeys = new Map<string, string>()
   private readonly busy = new Set<string>()
@@ -39,14 +36,23 @@ export class PiRuntime implements Runtime {
       return this.sessions()
     } catch (error) { await this.dispose(); throw error }
   }
-  private async handle(role: string, signal: AbortSignal, rebuild = false): Promise<Agent> {
+  private async close(role: string) {
+    const agent = this.agents.get(role)
+    if (!agent) return
+    this.agents.delete(role)
+    await agent.abort()
+    if (agent instanceof AgentSession) {
+      agent.dispose()
+      await agent.modelRuntime.dispose()
+    } else await agent.waitForIdle()
+  }
+  private async handle(role: string, signal: AbortSignal, rebuild = false) {
     const cached = this.agents.get(role)
     const control = this.options.controlled
     const key = control?.sessionKey(role) ?? role
     if (cached && !rebuild && this.sessionKeys.get(role) === key) return cached
     if (cached) {
-      await cached.waitForIdle()
-      this.agents.delete(role)
+      await this.close(role)
       this.identities.delete(role)
     }
     const { roleTools, roleModels, containerBackend, sessionDir } = this.options
@@ -64,9 +70,11 @@ export class PiRuntime implements Runtime {
       session = SessionManager.create(workspace, sessionDir)
     }
     signal.throwIfAborted()
-    const agent = createPiAgent(roleModels[role]!, workspace, roleTools[role]!,
-      containerBackend ? { mode: 'container', backend: containerBackend } : { mode: 'local' }, session,
-      control?.agent(role, roleModels[role]!))
+    const model = roleModels[role]!
+    const agent = control
+      ? await createControlledSession(model, session, roleTools[role]!, control.agent(role, model))
+      : createPiAgent(model, workspace, roleTools[role]!,
+        containerBackend ? { mode: 'container', backend: containerBackend } : { mode: 'local' }, session)
     this.agents.set(role, agent)
     this.sessionKeys.set(role, key)
     this.identities.set(role, session.getSessionId())
@@ -75,7 +83,7 @@ export class PiRuntime implements Runtime {
       await this.options.onSessions?.()
     }
     catch (error) {
-      this.agents.delete(role)
+      await this.close(role)
       this.identities.delete(role)
       throw error
     }
@@ -88,12 +96,14 @@ export class PiRuntime implements Runtime {
     if (this.busy.has(role)) throw new Error(`Concurrent request for role ${role}`)
     this.busy.add(role)
     try {
-      const request = this.options.controlled?.begin(execution) ?? execution
+      const control = this.options.controlled
+      // An evidence correction has one answer in the original commission, including parse errors.
+      if (control?.correcting && execution.correction) return { status: 'failure', output: { failure_kind: 'invalid_evidence_correction' } }
+      const request = control?.begin(execution) ?? execution
       let rebuild = false
       for (;;) {
         const result = await this.turn(request, role, rebuild)
-        if (!this.options.controlled || result.status !== 'failure' ||
-            !String(result.output.reason).includes('controlled_context_full')) return result
+        if (!control || control.correcting || result.status !== 'failure' || result.output.failure_kind !== 'context_window_exceeded') return result
         // Rebuild again after another tool filled the new session. If the
         // compact handoff itself does not fit, retrying it cannot help.
         if (rebuild && !result.output.tool_activity) return result
@@ -101,7 +111,7 @@ export class PiRuntime implements Runtime {
       }
     } finally {
       if (this.options.lifecycle?.[role] === 'ephemeral') {
-        this.agents.delete(role)
+        await this.close(role)
         this.identities.delete(role)
       }
       this.busy.delete(role)
@@ -111,19 +121,32 @@ export class PiRuntime implements Runtime {
     const { signal, phase } = execution
     signal.throwIfAborted()
     const agent = await this.handle(role, signal, rebuild)
+    if (agent instanceof AgentSession) {
+      const control = this.options.controlled!
+      agent.setActiveToolsByName(control.activeTools(role))
+      if (control.correcting) agent.settingsManager.setCompactionEnabled(false)
+    }
     const prompt = !rebuild && execution.correction ? execution.correction : await this.options.render(execution)
     const events: AgentEvent[] = []
-    const unsubscribe = agent.subscribe(event => {
-      if (event.type === 'message_end' || event.type === 'tool_execution_start' || event.type === 'tool_execution_end') events.push(event)
-    })
     let raw: string | undefined
     let reason: string | undefined
-    try { raw = await promptAgent(agent, prompt, signal) }
+    let failureKind = 'runtime_turn_failed'
+    try {
+      const last = await promptAgent(agent, prompt, signal, events)
+      if (this.options.controlled?.toolStop) failureKind = this.options.controlled.toolStop
+      else if (last.stopReason === 'stop') raw = contentText(last.content, '')
+      else {
+        reason = last.errorMessage || `Pi turn ended: ${last.stopReason}`
+        if (agent instanceof AgentSession) {
+          if (isContextOverflow(last, agent.model?.contextWindow)) failureKind = 'context_window_exceeded'
+          else if (last.stopReason === 'length') failureKind = 'generation_truncated'
+        }
+      }
+    }
     catch (error) { reason = String(error) }
-    finally { unsubscribe() }
     const evidence = { session_id: agent.sessionId, events_path: await this.options.onEvents?.(phase.id, events) }
     signal.throwIfAborted()
-    if (raw === undefined) return { status: 'failure', output: { ...evidence, failure_kind: 'runtime_turn_failed', reason,
+    if (raw === undefined) return { status: 'failure', output: { ...evidence, failure_kind: failureKind, reason,
       ...(this.options.controlled ? { tool_activity: events.some(e => e.type === 'tool_execution_end') } : {}) } }
     const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n```\s*$/.exec(raw.trim())
     let output: unknown
@@ -133,9 +156,6 @@ export class PiRuntime implements Runtime {
     return { status: 'success', output: output as Data }
   }
   async dispose(): Promise<void> {
-    const agents = [...this.agents.values()]
-    this.agents.clear()
-    for (const agent of agents) agent.abort()
-    await Promise.all(agents.map(agent => agent.waitForIdle()))
+    await Promise.all([...this.agents.keys()].map(role => this.close(role)))
   }
 }

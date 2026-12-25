@@ -7,9 +7,10 @@ import { controlledOperations, type DomainBridge } from '../bridge.js'
 import { AttemptTimeout, Exhausted, TaskBudget, type Limits } from './budget.js'
 import { bad, belongsTo, caseDelta, comparable, compare, covers, failedSignature, fullPass, matchesRegression, mismatchedInputs, valid,
   type Observation, type Regression, type Row, type Trial, type Version, type Comparison } from './evidence.js'
-import { pageText, readFileIn, restrictedTools, roleTools, sourceInventory, sourcePath, workspaceTool } from './tools.js'
+import { ToolProgress } from './progress.js'
+import { declaredSourcesReady, pageText, readFileIn, restrictedTools, roleTools, sourceInventory, sourcePath, workspaceTool } from './tools.js'
 
-type Route = 'init' | 'plan' | 'develop' | 'oracle' | 'pack' | 'compile' | 'fast' | 'full' | 'verify' |
+type Route = 'init' | 'develop' | 'oracle' | 'pack' | 'compile' | 'fast' | 'full' | 'verify' |
   'diagnose' | 'baseline' | 'independent' | 'finish'
 type Terminal = 'complete' | 'failed' | 'blocked'
 interface Pause {
@@ -29,7 +30,8 @@ function opposition(a: Observation, b: Observation, uuid: string): Conflict | un
 }
 interface Commission {
   id: string; question: string; criterion: string; version?: string; evidence: string[]
-  returnTo: 'plan' | 'develop'; trigger: string
+  trigger: string
+  correction?: { response: Data; reason: string; invalid: string[] }
 }
 interface ProbeResponse { records: Observation[]; selection?: Data; unsupported?: string }
 interface Failure {
@@ -64,8 +66,10 @@ export class ControlledTask {
   private algorithm = 1
   private draft = 0
   private card!: Data
+  private scaffold!: Data
   private ids: string[] = []
   private readonly evidence = new Map<string, unknown>()
+  private readonly lookups = new Map<string, string>()
   private readonly versions = new Map<string, Version>()
   private readonly comparisons = new Map<string, Comparison>()
   private readonly observations = new Map<string, Observation>()
@@ -94,8 +98,9 @@ export class ControlledTask {
   private pending?: { result: Observation; uuid: string; conflicting?: Observation; reason: string }
   private commission?: Commission
   private consultation?: Data
-  private plan?: Data
   private submission?: Data
+  private progress!: ToolProgress
+  toolStop?: string
   private report: Data = {}
   private refs: string[] = []
   private readonly regressions = new Map<string, Regression>()
@@ -105,6 +110,7 @@ export class ControlledTask {
   private risk = false
   private published?: string
   private serial = 0
+  private readonly started = performance.now()
   constructor(private readonly runId: string, private readonly workspace: string, directory: string,
               private readonly bridge: DomainBridge, limits?: Partial<Limits>) {
     this.root = join(directory, 'controlled')
@@ -121,6 +127,7 @@ export class ControlledTask {
   private async log(event: string, before: Data, details: Data = {}) {
     const after = this.state()
     const entry = { seq: ++this.serial, run_id: this.runId, event, reason: this.reason, before, after,
+      elapsed_ms: Math.round(performance.now() - this.started),
       sessions: this.sessions, evidence: this.refs, allowed_next: this.outcome ? [] : [this.route],
       budget: after.budget, ...details }
     await appendFile(join(this.root, 'decisions.jsonl'), JSON.stringify(entry) + '\n', { mode: 0o600 })
@@ -155,7 +162,6 @@ export class ControlledTask {
     this.primary = this.verification = this.independentCheck = this.inputBaseline = undefined
   }
   private invalidate() {
-    this.draft++
     if (this.current) this.previous = this.current
     this.current = this.compiled = this.fast = undefined
     this.revokePass()
@@ -186,30 +192,62 @@ export class ControlledTask {
     }
     this.card = JSON.parse(await readFile(join(this.root, 'card.json'), 'utf8'))
     this.ids = this.card.order as string[]
+    this.scaffold = await this.call<Data>('scaffold', {})
     this.evidence.set('card', this.card)
     this.evidence.set('research', JSON.parse(await readFile(join(this.root, 'research.json'), 'utf8')))
     this.evidence.set('environment', p1)
-    this.go('plan', 'task_ready', ['card', 'research', 'environment'])
+    this.go('develop', 'task_ready', ['card', 'research', 'environment'])
   }
+  get correcting() { return !!this.commission?.correction }
+  private get diagnosticBuild() { return !!this.current && this.compiled?.status === 'completed' && !!this.compiled.build_id }
+  private unavailable(role: string, name: string) {
+    if (this.correcting) return 'Return the corrected evidence IDs without tools.'
+    if (['write', 'edit'].includes(name) && this.pause) return 'Official edits paused. Resolve the conflicting observations first.'
+    if (['replay', 'oracle_probe', 'compare_runs'].includes(name)) {
+      if (!this.diagnosticBuild) return 'No diagnostic build. Inspect source or compiler evidence instead.'
+      const left = this.budget.remaining().oracleExperiments
+      if (role === 'oracle' && left !== null && left < (name === 'compare_runs' ? 2 : 1)) return 'Reached the commission experiment limit.'
+    }
+  }
+  activeTools(role: string) { return roleTools[role]!.filter(name => !this.unavailable(role, name)) }
   agent(role: string, model: PiModel): ControlledAgent {
     return {
+      limits: this.budget.limits,
       tools: restrictedTools(role, (name, args, signal) => this.tool(role, name, args, signal)),
+      toolError: name => this.unavailable(role, name),
+      onDenied: (name, reason) => this.log('denied', this.state(), { role, name, reason }),
+      afterTools: async () => {
+        if (this.correcting) {
+          this.toolStop = 'invalid_evidence_correction'
+          return
+        }
+        const ready = this.progress.checkSources && await declaredSourcesReady(this.workspace)
+        const { hint, ...turn } = this.progress.finish(role === 'oracle', !!this.pause, ready)
+        await this.log('tool_turn', this.state(), { role, ...turn })
+        this.toolStop = turn.stop
+        if (!this.toolStop) return { tools: this.activeTools(role), hint }
+      },
       streamFn: this.budget.stream(role, model),
-      onUsage: async message => {
+      onUsage: async (message, compaction) => {
         const before = this.state()
         const request = this.budget.settle(message)
-        await this.log('model_request', before, { role, request, error: message.errorMessage })
+        if (!compaction) this.progress.generated += Number(request?.spent ?? 0)
+        await this.log('model_request', before, { role, request, compaction, error: message.errorMessage })
+        const left = this.budget.remaining()
+        return role === 'oracle' ? left.oracleTokens : left.tokens
       },
     }
   }
   begin(execution: Execution) {
-    if (execution.phase.id !== 'controlled_' + this.route || !['develop', 'plan', 'oracle'].includes(this.route)) {
+    if (execution.phase.id !== 'controlled_' + this.route || !['develop', 'oracle'].includes(this.route)) {
       throw new Error('Unexpected Controlled model phase')
     }
     const oracle = this.route === 'oracle'
     const reserve = this.budget.modelWallReserve(oracle) +
       (this.verificationProbes() + (oracle ? this.repairProbes() : 0)) * this.budget.limits.probeSeconds
     const signal = this.budget.signal(execution.signal, reserve)
+    if (!execution.correction) this.progress = new ToolProgress()
+    this.toolStop = undefined
     this.execution = { ...execution, signal }
     return this.execution
   }
@@ -228,10 +266,16 @@ export class ControlledTask {
     const fresh = this.fresh.delete(role)
     if (role === 'oracle') {
       const ticket = this.commission!
-      const { algorithm, tiling, precision, branches } = this.plan ?? {}
+      if (ticket.correction) {
+        const { reason, invalid } = ticket.correction
+        return 'Correct the previous verdict once. Return the full JSON object. Cite only supporting IDs from allowed; ' +
+          'put paths in finding. If none support it, return unresolved with evidence=[].\n' +
+          JSON.stringify({ reason, invalid, allowed: ticket.evidence })
+      }
+      const { summary, branches } = this.submission ?? {}
       brief = { ...ticket, facts: this.report, excluded: [...this.excluded], scope: 'this commission only',
-        plan: this.plan && { algorithm, tiling, precision, branches }, pause: this.pause,
-        source_files: await sourceInventory(this.workspace), diagnostic_build: !!this.compiled?.build_id,
+        submission: this.current && { summary, branches }, pause: this.pause,
+        source_files: await sourceInventory(this.workspace), diagnostic_build: this.diagnosticBuild,
         // Historical summaries guide the investigation but are not evidence about this build.
         prior_attempts: this.failures.filter(f => f.version !== this.current).slice(-4).map(f => ({
           version: f.version.id, stage: f.record.kind, failure: f.signature.slice(0, 600),
@@ -250,7 +294,8 @@ export class ControlledTask {
       const { cases, order, ...contract } = this.card
       const data = this.evidence.get('research') as Data
       brief = { run_id: this.runId, ...this.state(), reason: this.reason, evidence: this.refs,
-        task: this.card.name, source_files: files, sources, current_plan: this.plan, submission: this.submission,
+        task: this.card.name, source_files: files, sources, submission: this.submission,
+        diagnostic_build: this.diagnosticBuild,
         counterexamples: [...this.counterexamples], excluded: [...this.excluded],
         regressions: [...this.regressions.values()].map(({ uuid, direction, trial, comparison }) => {
           const { seed, input_fingerprint, input_source, device, sync, independent_inputs } = trial.rows.find(r => r.uuid === uuid)!
@@ -258,15 +303,17 @@ export class ControlledTask {
             independent_inputs, seed, input_fingerprint, input_source, device }
         }),
         observations: this.report, consultation: this.consultation, decisions_pending: this.reason,
-        ...(fresh || this.route === 'plan' ? {
+        ...(fresh ? {
+          scaffold: this.draft === 0 ? this.scaffold : undefined,
           specification: contract, workloads: order, first_case: (cases as Data)[this.ids[0]!],
-          reference_sample: data.reference, knowledge: clip(data.knowledge, 7000),
-          environment: clip(this.evidence.get('environment'), 1800),
+          reference_sample: data.reference, knowledge: data.knowledge,
+          environment: (this.evidence.get('environment') as Data).target,
           originals: ['card', 'research', 'environment'],
         } : {}),
       }
     }
-    if (this.compactOnRebuild.delete(role)) {
+    const compact = this.compactOnRebuild.delete(role)
+    if (compact) {
       // Preserve the full role-specific handoff behind the same evidence ACL.
       // Clipping limits previews only. The provider counts the final request.
       const original = 'brief-' + randomUUID()
@@ -274,7 +321,7 @@ export class ControlledTask {
       if (role === 'oracle') this.commission!.evidence.push(original)
       const { window, generation } = this.budget.limits
       const limit = Math.max(256, Math.min(4096, Math.floor((window - generation) / 8)))
-      const essential = ['pause', 'paused', 'budget', 'version', 'candidate_sha256', 'reason', 'scope']
+      const essential = ['pause', 'paused', 'budget', 'version', 'candidate_sha256', 'reason', 'scope', 'knowledge']
       for (const [key, value] of Object.entries(brief)) {
         if (value === undefined || essential.includes(key)) continue
         const text = JSON.stringify(value)
@@ -282,6 +329,24 @@ export class ControlledTask {
       }
       brief.original_brief = original
       brief.retrieval = 'Use evidence with original_brief and offset for the full handoff. Read files in pages.'
+    }
+    if (brief.knowledge) {
+      // Budget each group separately so a long header cannot crowd out all guidance.
+      const preview = { ...brief.knowledge as Data }
+      for (const group of ['declarations', 'cards']) {
+        let room = Math.floor(this.budget.limits.window / (compact ? 32 : 4))
+        const items = list(preview[group])
+        const shown = items.filter(item => {
+          const size = JSON.stringify(item).length
+          if (size > room) return false
+          room -= size
+          return true
+        })
+        preview[group] = shown
+        this.progress.knowledge(shown, true)
+        if (shown.length < items.length) preview[group + '_omitted'] = items.length - shown.length
+      }
+      brief.knowledge = preview
     }
     return this.bridge.render({ ...execution, input: { brief } })
   }
@@ -304,28 +369,51 @@ export class ControlledTask {
     this.budget.checkUsage(role === 'oracle')
     if (this.outcome || !roleTools[role]?.includes(name) || this.execution.phase.agent !== role ||
         this.execution.phase.id !== 'controlled_' + this.route) throw new Error('Tool outside authorized role')
-    if (['write', 'edit'].includes(name) && (this.pause || this.route !== 'develop')) throw new Error('Official edits paused or not authorized')
+    // An earlier call in the same sequential batch can invalidate the build or pause edits.
+    const reason = this.unavailable(role, name)
+    if (reason) throw new Error(reason)
   }
   private async tool(role: string, name: string, args: Data, signal: AbortSignal) {
     const before = this.state()
-    const argsSummary = { role, name, path: args.path, uuid: args.uuid, id: args.id }
+    const argsSummary: Data = { role, name, path: args.path, uuid: args.uuid, id: args.id, file: args.file, offset: args.offset }
     const authorize = () => this.authorize(role, name, signal)
     try {
       authorize()
       let result: unknown
       if (['read', 'edit', 'write'].includes(name)) {
-        result = await workspaceTool(this.workspace, name, args, authorize)
-        if (name !== 'read') this.invalidate()
+        const { text, changed, substantive } = await workspaceTool(this.workspace, name, args, authorize)
+        // Even whitespace invalidates a frozen build, but it cannot renew a stalled investigation.
+        if (changed) this.invalidate()
+        if (substantive) {
+          this.draft++
+          this.progress.edited = true
+        }
+        Object.assign(argsSummary, { changed, substantive })
+        result = text
       } else if (name === 'evidence') result = await this.original(role, args)
       else if (name === 'lookup') {
-        const id = 'lookup-' + randomUUID()
-        const answer = await this.call<Data>('lookup', { queries: [{ mode: args.mode, query: args.query }] }, signal)
-        await this.save(id, answer)
-        if (role === 'oracle') this.commission!.evidence.push(id)
-        result = { id, ...answer }
+        const query = string(args.query).slice(0, 240)
+        const key = JSON.stringify([this.sessions[role], args.mode, query])
+        const previous = this.lookups.get(key)
+        Object.assign(argsSummary, { mode: args.mode, query, repeated: !!previous, id: previous, new_items: 0 })
+        if (previous) result = { id: previous, note: 'Already supplied. Use evidence with this id to reread.' }
+        else {
+          const id = 'lookup-' + randomUUID()
+          const answer = await this.call<Data>('lookup', args, signal)
+          await this.save(id, answer)
+          this.lookups.set(key, id)
+          if (role === 'oracle') this.commission!.evidence.push(id)
+          argsSummary.id = id
+          argsSummary.new_items = this.progress.knowledge([...list(answer.results), ...list(answer.symbols), ...list(answer.fallback_cards)])
+          result = { id, ...answer }
+        }
       } else if (name === 'compare_runs' || name === 'replay' || name === 'oracle_probe') {
         result = await this.experiment(role, name, args, signal)
       } else throw new Error('Tool unavailable')
+      if ((name === 'read' || name === 'evidence') && string(result) && !string(args.id).startsWith('lookup-')) {
+        this.progress.note(name, args.path ?? args.id, args.file, args.offset ?? 0)
+      }
+      argsSummary.returned_bytes = Buffer.byteLength(typeof result === 'string' ? result : JSON.stringify(result))
       await this.log('tool', before, argsSummary)
       return result
     } catch (error) {
@@ -354,7 +442,13 @@ export class ControlledTask {
       (timeout, deadline) => this.call<ProbeResponse>(kind, { ...params, timeout, version }, deadline),
       { investigation: kind === 'compare' || kind === 'replay', verificationProbes: this.verificationProbes(),
         repairProbes: this.repairProbes() })
-    for (const record of response.records) await this.record(record)
+    for (const record of response.records) {
+      await this.record(record)
+      if (['compare', 'replay', 'oracle_probe'].includes(kind) && valid(record)) {
+        this.progress.note('measurement', record.rows.map(r => [r.uuid, r.device, r.sync, r.independent_inputs,
+          r.input_fingerprint, r.status, r.phase, r.error_details]))
+      }
+    }
     return response
   }
   private async experiment(role: string, name: string, args: Data, signal: AbortSignal) {
@@ -378,7 +472,6 @@ export class ControlledTask {
     }
     if (!string(args.prediction) || !string(args.falsifier)) throw new Error('Prediction and falsifier are required')
     if (name === 'oracle_probe') {
-      if (!this.compiled?.build_id) throw new Error('No diagnostic build. Inspect source or compiler evidence instead.')
       if (args.markers && uuids.length !== 1) throw new Error('Use markers with one UUID only')
       const trial = { uuids, sync: args.sync ?? 'async', independent: true, markers: args.markers }
       const id = 'probe-' + randomUUID()
@@ -407,6 +500,7 @@ export class ControlledTask {
     this.observe(response.records, true)
     if (this.pause) result.applies_to_pause = this.matchesPause(result, this.pause)
     this.comparisons.set(id, result)
+    if (result.stable) this.progress.note('contrast', uuid, factor, result.fix_direction)
     if (result.eliminated && result.applies_to_pause !== false && !this.excluded.has(result.eliminated)) {
       this.excluded.add(result.eliminated)
       this.newExclusions.add(result.eliminated)
@@ -437,9 +531,8 @@ export class ControlledTask {
     this.refs = [record.id]
   }
   private delegate(question: string, criterion: string, key: string, trigger: string) {
-    const returnTo = this.route === 'plan' ? 'plan' : 'develop'
     if (!question || !criterion || this.commissions.has(key)) {
-      this.go(returnTo, 'no_new_investigation', this.refs)
+      this.go('develop', 'no_new_investigation', this.refs)
       return
     }
     this.commissions.add(key)
@@ -456,7 +549,7 @@ export class ControlledTask {
         }
       }
     }
-    this.commission = { id: 'commission-' + randomUUID(), question, criterion, returnTo, trigger, version: this.current?.id,
+    this.commission = { id: 'commission-' + randomUUID(), question, criterion, trigger, version: this.current?.id,
       evidence: [...evidence] }
     this.go('oracle', 'independent_investigation')
   }
@@ -464,16 +557,24 @@ export class ControlledTask {
     const response = this.execution.scope.state.response as Data
     if (response.framework_execution_status !== 'success') {
       const reason = string(response.reason) || string(response.error) || string(response.failure_kind)
-      const exhausted = /budget|context_full|wall time|TimeoutError/.test(reason) || response.failure_kind === 'phase_timeout'
-      if (this.route === 'oracle' && exhausted) {
-        const { returnTo } = this.commission!
-        this.commission = undefined
-        this.consultation = { verdict: 'unresolved', reason }
-        if (this.pause?.reason === 'comparison_pending') return this.go('baseline', 'need_comparable_baseline')
-        return this.go(returnTo, 'commission_budget_exhausted')
+      const left = this.budget.remaining()
+      const truncated = response.failure_kind === 'generation_truncated'
+      const overflow = response.failure_kind === 'context_window_exceeded'
+      const exhausted = /controlled_\w+_budget_exhausted|wall time|TimeoutError/.test(reason) || response.failure_kind === 'phase_timeout' ||
+        (truncated && (this.route === 'oracle' ? left.oracleTokens : left.tokens) <= 0)
+      if (this.route === 'oracle' && (this.toolStop || this.correcting || exhausted || truncated || overflow)) {
+        const outcome = exhausted ? 'commission_budget_exhausted' : this.correcting ? 'rejected_advice' : String(response.failure_kind)
+        return this.returnAdvice(response, outcome, { reason })
       }
-      if (/controlled_context_full/.test(reason)) return this.stop('failed', 'context_window_exceeded', 'Increase the window for the compact handoff: ' + reason)
+      if (response.failure_kind === 'development_stalled') {
+        const key = 'stalled:' + this.draft
+        if (this.commissions.has(key)) return this.stop('failed', 'development_stalled', 'No new evidence or edit after independent advice.')
+        return this.delegate('What is the smallest next change that would get this draft to a useful build or test?',
+          'Identify a concrete blocker in the draft or latest observations. Cite evidence and propose one check.', key, 'development_stalled')
+      }
+      if (overflow) return this.stop('failed', 'context_window_exceeded', 'Increase the window for the compact handoff: ' + reason)
       if (exhausted) return this.stop('failed', 'budget_exhausted', reason)
+      if (truncated) return this.stop('failed', 'generation_truncated', 'The model hit an output limit. Retry with smaller edits or a larger generation allowance.')
       const external = response.failure_kind === 'runtime_turn_failed' || response.failure_kind === 'phase_timeout'
       return this.stop(external ? 'blocked' : 'failed', external ? 'model_unavailable' : 'no_verifiable_solution', reason)
     }
@@ -484,35 +585,28 @@ export class ControlledTask {
       const key = `question:${this.algorithm}:${this.route}:${source}:${this.pause?.uuid ?? ''}:${question.toLowerCase()}`
       return this.delegate(question, string(response.criterion), key, 'consult')
     }
-    if (this.route === 'plan') {
-      this.plan = response
-      const symbols = list(response.symbols).filter(s => typeof s === 'string' && s.trim()).slice(0, 12)
-      const queries = symbols.map(query => ({ mode: 'symbol', query, conditions: { algorithm: response.algorithm, precision: response.precision } }))
-      const declarations = queries.length ? await this.call<Data>('lookup', { queries }) : {}
-      const id = 'plan-' + randomUUID()
-      this.report = { declarations, task: this.card.name }
-      await this.save(id, this.report)
-      return this.go('develop', 'implement_plan', [id])
-    }
     if (this.route === 'oracle') {
       const commission = this.commission!
       const ids = list(response.evidence)
-      const stale = commission.version !== this.current?.id || ids.some(id => !commission.evidence.includes(id)) ||
-        (response.verdict !== 'unresolved' && !ids.length)
-      this.consultation = stale ? { verdict: 'unresolved', reason: 'stale or unreferenced advice' } : response
-      await this.save(commission.id, { commission, response, stale })
-      this.commission = undefined
-      if (this.pause?.reason === 'comparison_pending') return this.go('baseline', 'need_comparable_baseline', [...this.refs, commission.id])
-      return this.go(commission.returnTo, stale ? 'rejected_advice' : 'investigation_returned', [...this.refs, commission.id])
+      const invalid = ids.filter(id => !commission.evidence.includes(id))
+      const stale = commission.version !== this.current?.id || invalid.some(id => this.evidence.has(id))
+      const reason = stale ? 'evidence outside this commission' : invalid.length ? 'unknown evidence ID' :
+        response.verdict !== 'unresolved' && !ids.length ? 'missing evidence' : undefined
+      if (reason && !stale && !commission.correction && this.budget.remaining().oracleTokens > 0) {
+        commission.correction = { response, reason, invalid }
+        return this.go('oracle', 'correct_evidence')
+      }
+      return reason ? this.returnAdvice(response, 'rejected_advice', { reason, invalid }) :
+        this.returnAdvice(response, 'investigation_returned')
     }
     if (this.route !== 'develop') throw new Error('Unexpected response')
     if (response.action === 'stop') return this.stop('failed', 'no_verifiable_solution', string(response.reason) || 'Review the remaining counterexamples')
     if (this.pause?.reason === 'comparison_pending') return this.go('baseline', 'need_comparable_baseline')
     if (response.action === 'replan') {
       this.algorithm++
-      this.plan = undefined
+      this.report.algorithm_change = string(response.reason)
       this.newExclusions.clear()
-      return this.go('plan', 'algorithm_change')
+      return this.go('develop', 'algorithm_change')
     }
     if (response.action === 'resume') return this.resume(response)
     if (this.pause) return this.go('develop', 'paused_submission_rejected')
@@ -520,6 +614,7 @@ export class ControlledTask {
       const target = [...this.versions.values()].find(v => v.candidate_sha256 === response.candidate_sha256)
       if (!target) return this.go('develop', 'unknown_rollback_target')
       await this.call('rollback', { version: target })
+      this.draft++
       this.invalidate()
       if (response.incompatible === true) this.algorithm++
       return this.go('develop', 'rollback_requires_revalidation', [target.id])
@@ -527,6 +622,15 @@ export class ControlledTask {
     if (response.action !== 'submit') throw new Error('Unrecognized developer action')
     this.submission = response
     this.go('pack', 'source_submitted')
+  }
+  private async returnAdvice(response: Data, reason: string, rejection?: Data) {
+    const commission = this.commission!
+    await this.save(commission.id, { commission, response, stale: !!rejection })
+    this.commission = undefined
+    this.consultation = rejection ? { verdict: 'unresolved', ...rejection } : response
+    const refs = [...this.refs, commission.id]
+    if (this.pause?.reason === 'comparison_pending') return this.go('baseline', 'need_comparable_baseline', refs)
+    this.go('develop', reason, refs)
   }
   private matchesPause(comparison: Comparison, lock: Pause) {
     const original = this.observations.get(lock.evidence[0]!)
@@ -662,7 +766,7 @@ export class ControlledTask {
     }
     const failures = [...new Set([...this.counterexamples, ...[...this.regressions.values()].map(r => r.uuid)])]
     const passed = [...this.lastCases.values()].filter(row => row.status === 'PASSED').map(row => row.uuid)
-    const branches = [...list(this.submission?.branches), ...list(this.plan?.branches)]
+    const branches = list(this.submission?.branches)
     const { records, selection } = await this.probes('fast', { failures, passed, branches })
     const result = records[0]
     if (!result || result.status === 'unsupported') {

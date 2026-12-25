@@ -15,9 +15,11 @@ from workflow.operator_benchmark import _prepare_evaluation_runtime, evaluate_an
 from .artifacts import (
     clean_rebuild, copy_task, freeze, publish, read, rollback, save, version_dir,
 )
-from .context import changed_branches, lookup, select_cases
+from .context import changed_branches, select_cases
 from .device import validate_markers
 from .evidence import compile_error, make_record
+from .knowledge import lookup
+from .scaffold import create_scaffold
 
 
 def _stage(frozen: Path, directory: Path) -> None:
@@ -249,10 +251,10 @@ def controlled(request: dict) -> dict:
     params = execution["input"]
     action = request["operation"]
     constraints = context.get("OPERATOR_CONSTRAINTS", "")
+    if action == "scaffold":
+        return create_scaffold(task, read(root / "card.json"), context["TARGET_SOC"])
     if action == "lookup":
-        index = read(root / "index.json")
-        return {"results": [lookup(index, req["mode"], req["query"], req.get("conditions"))
-                            for req in params["queries"]]}
+        return lookup(read(root / "index.json"), params["mode"], params["query"])
     if action == "pack":
         return freeze(root, task, run_id, constraints, params.get("previous"))
     version = params["version"]

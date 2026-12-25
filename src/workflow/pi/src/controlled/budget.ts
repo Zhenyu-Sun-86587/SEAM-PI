@@ -6,7 +6,7 @@ import { controlledPayload } from './provider.js'
 
 export const defaults = {
   tokens: 4_000_000, builds: 40, deviceSeconds: 14_400, wallSeconds: 21_600,
-  window: 262_144, generation: 131_072, repairTokens: 0,
+  window: 262_144, generation: 131_072, thinkingTokens: null as number | null, repairTokens: 0,
   oracleTokens: null as number | null, oracleExperiments: null as number | null,
   compileSeconds: 600, probeSeconds: 120, fullSeconds: 2400,
 }
@@ -19,6 +19,7 @@ interface Pending {
   role: string
   input: number
   generation: number
+  thinkingTokensRequested?: number
   session?: string
   source: string
   window: number
@@ -32,7 +33,7 @@ export class TaskBudget {
   private pending?: Pending
   constructor(options: Partial<Limits> = {}) {
     for (const [key, value] of Object.entries(options)) {
-      if (value === null && (key === 'oracleTokens' || key === 'oracleExperiments')) continue
+      if (value === null && (key === 'oracleTokens' || key === 'oracleExperiments' || key === 'thinkingTokens')) continue
       if (!Object.hasOwn(defaults, key) || value === null || !Number.isSafeInteger(value) || value < 0) throw new Error(`Invalid Controlled budget: ${key}`)
     }
     this.limits = { ...defaults, ...options }
@@ -104,7 +105,8 @@ export class TaskBudget {
     if (!Number.isSafeInteger(input) || input <= 0 || !Number.isSafeInteger(window) || window <= 0) {
       throw new Error('Invalid provider token count or model window')
     }
-    if (input >= window) throw new Error('controlled_context_full')
+    // Let Pi recognize a preflight overflow just as it would a provider rejection.
+    if (input >= window) throw new Error('controlled_context_full: context window exceeded')
     const generation = Math.min(limit, window - input)
     this.pending = { role, input, generation, session, source, window }
     return generation
@@ -134,10 +136,16 @@ export class TaskBudget {
           ...options, maxRetries: 0, maxTokens: generation, reasoning: 'xhigh',
           onPayload: async (raw, target) => {
             const replacement = await options?.onPayload?.(raw, target)
-            const payload = controlledPayload(replacement === undefined ? raw : replacement, generation, spec.effortField)
+            const body = replacement === undefined ? raw : replacement
+            const request = (max: number) => controlledPayload(body, max, spec.effortField, this.limits.thinkingTokens)
+            let payload = request(generation)
             if (spec.countPayload) {
               const count = await spec.countPayload(payload, options?.signal)
-              payload.max_tokens = this.reserve(role, count.tokens, Math.min(window, count.window ?? window), generation, count.source, options?.sessionId)
+              const max = this.reserve(role, count.tokens, Math.min(window, count.window ?? window), generation, count.source, options?.sessionId)
+              if (max < generation) payload = request(max)
+            }
+            if (this.pending && typeof payload.thinking_token_budget === 'number') {
+              this.pending.thinkingTokensRequested = payload.thinking_token_budget
             }
             return payload
           },
@@ -167,6 +175,8 @@ export class TaskBudget {
     this.used.tokens += spent
     if (reservation.role === 'oracle') this.commission.tokens += spent
     return { ...reservation, reported, output, spent, stopReason: message.stopReason,
-      usageMissing: !reported || !output, combinedGenerationLimit: true, separateThinkingLimitSupported: false }
+      usageMissing: !reported || !output, combinedGenerationLimit: true,
+      // A request field is not evidence that the server enforced it.
+      separateThinkingLimitSupported: reservation.thinkingTokensRequested === undefined ? false : null }
   }
 }

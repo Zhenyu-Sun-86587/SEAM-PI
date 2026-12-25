@@ -37,7 +37,6 @@ phases:
     type: dispatch
     route_field: "${state.controlled.route}"
     routes:
-      plan: controlled_plan
       develop: controlled_develop
       oracle: controlled_oracle
       pack: controlled_pack
@@ -50,27 +49,6 @@ phases:
       independent: controlled_independent
       finish: controlled_finish
     transitions: {on_failure: failed}
-
-  - id: controlled_plan
-    type: llm
-    agent: developer
-    prompt_template: controlled_plan
-    output_as: response
-    output_schema:
-      type: object
-      oneOf:
-        - required: [algorithm, tiling, precision]
-          properties:
-            algorithm: {type: string, minLength: 1}
-            tiling: {type: string, minLength: 1}
-            precision: {type: string, minLength: 1}
-            symbols: {type: array, items: {type: string}}
-        - required: [action, question, criterion]
-          properties:
-            action: {const: consult}
-            question: {type: string, minLength: 1}
-            criterion: {type: string, minLength: 1}
-    transitions: {on_success: controlled_review, on_failure: controlled_review}
 
   - id: controlled_develop
     type: llm

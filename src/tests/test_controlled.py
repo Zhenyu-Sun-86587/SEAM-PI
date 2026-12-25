@@ -13,19 +13,13 @@ import torch
 
 from eval.task_config import ensure_task_config
 from workflow.controlled import artifacts, bridge, device
-from workflow.controlled.context import (
-    changed_branches,
-    collect_knowledge,
-    lookup,
-    pin_index,
-    select_cases,
-    task_card,
-)
+from workflow.controlled.context import changed_branches, select_cases, task_card
 from workflow.controlled.device import (
     UnsupportedDiagnostic, _baseline, _clone, _input_fingerprint, _observed_device, _shares,
     _stage_library, build, error_details, probe,
 )
 from workflow.controlled.evidence import compile_error, read_traces
+from workflow.controlled.knowledge import collect_knowledge, lookup, pin_index
 from workflow.controlled.reference import sample
 
 
@@ -53,18 +47,28 @@ def index(tmp_path: Path) -> dict:
         con.executescript("""
             CREATE TABLE meta(key TEXT, value TEXT);
             INSERT INTO meta VALUES('cann_version', '8.3.RC1');
+            INSERT INTO meta VALUES('cann_include', '/test/cann');
             CREATE TABLE symbols(id INTEGER PRIMARY KEY, name, name_lower, kind, header_path,
                                  abs_path, line_no, cann_version, signature);
-            INSERT INTO symbols VALUES(1,'SetHF32','sethf32','func','matmul.h','/test/matmul.h',
-                                       15,'8.3.RC1','SetHF32(bool)');
-            INSERT INTO symbols VALUES(2,'SetHF32','sethf32','func','other.h','/test/other.h',
-                                       47,'8.3.RC1','SetHF32(int mode)');
+            INSERT INTO symbols VALUES(1,'SetHF32','sethf32','func',
+                '/test/cann/ascendc/include/highlevel_api/lib/matrix/matmul/test_api.h',
+                '/test/absolute',15,'8.3.RC1','void SetHF32(bool);');
+            INSERT INTO symbols VALUES(2,'SetHF32','sethf32','func',
+                'basic_api/interface/other.h','/test/other.h',47,'8.3.RC1',
+                'void SetHF32(int mode) { PRIVATE_SOLUTION(); }');
+            INSERT INTO symbols VALUES(3,'SetHF32','sethf32','func',
+                'ops-nn/Matmul/op_kernel/k.h','/test/k.h',10,'8.3.RC1','void SetHF32(PRIVATE_SOLUTION);');
+            INSERT INTO symbols VALUES(4,'SetHF32','sethf32','func',
+                'basic_api/impl/k.h','/test/k.h',11,'8.3.RC1','void SetHF32(PRIVATE_SOLUTION);');
+            INSERT INTO symbols VALUES(5,'InlineApi','inlineapi','class',
+                'basic_api/interface/other.h','/test/other.h',52,'8.3.RC1',
+                'class InlineApi { public: void Run() const noexcept { PRIVATE_SOLUTION(); } };');
             CREATE TABLE examples(id INTEGER PRIMARY KEY, repo, op_name, op_name_lower, role,
                                   rel_path, abs_path, api_calls, preview);
-            INSERT INTO examples VALUES(1,'cann-samples','MatmulCustomMultiCore','matmulcustommulticore',
-                                        'kernel','k.cpp','/test/k.cpp','SetHF32','Kernel snippet');
-            INSERT INTO examples VALUES(2,'cann-samples','MatmulCustomMultiCore','matmulcustommulticore',
-                                        'host','h.cpp','/test/h.cpp','GetTiling','Host snippet');
+            INSERT INTO examples VALUES(1,'cann-samples','Matmul','matmul',
+                                        'kernel','k.cpp','/test/k.cpp','SetHF32','PRIVATE_SOLUTION');
+            CREATE TABLE docs(id INTEGER PRIMARY KEY, title, body);
+            INSERT INTO docs VALUES(1,'Matmul SetHF32 507014','PRIVATE_SOLUTION');
         """)
     return pin_index(db)
 
@@ -75,20 +79,52 @@ def test_uuid_card_prefers_reference_semantics_and_preserves_overloads_and_prove
     assert card["cases"]["case-2"]["inputs"]["x"]["shape"] == [1, 2, 2]
     assert card["cases"]["case-2"]["original"]["axes"] == {"K": 2}
     assert card["cases"]["case-2"]["tolerance"] == {"rtol": 0.01}
-    examples, docs = collect_knowledge(card, index)
-    assert examples["query"] == "Matmul"
-    assert {entry["role"] for entry in examples["results"]} == {"kernel", "host"}
-    assert "float32 ND" in docs["query"]
-    assert examples["results"][0]["op_name"] == "MatmulCustomMultiCore"
-    assert "index_sha256" not in examples
-    assert "task_sha256" not in card
-    assert examples["version"] == "8.3.RC1"
-    assert examples["conditions"]["layouts"] == ["ND"]
+    assert card["profile"]["axis_ranges"] == {"B": [1, 1], "M": [1, 10], "K": [1, 10], "N": [1, 10]}
+    tensor = card["profile"]["inputs"]["x"][0]
+    assert tensor["numel"] == [1, 100] and tensor["boundary_uuids"] == ["case-1", "case-10"]
+    assert tensor["last_dim_not_32B"] == 9 and tensor["layout"] == "ND"
+    assert card["profile"]["tolerances"] == [{"override": {"rtol": 0.01}, "count": 10}]
+    assert card["operations"] == ["Matmul"]
+    knowledge = collect_knowledge(card, index)
+    assert knowledge["index_version"] == "8.3.RC1"
+    assert any(c["section"].startswith("HF32") for c in knowledge["cards"])
+    assert "Matmul" in knowledge["missing_symbols"]
     overloads = lookup(index, "symbol", "AscendC::SetHF32")
-    assert {entry["signature"] for entry in overloads["results"]} == {"SetHF32(bool)", "SetHF32(int mode)"}
+    assert knowledge["declarations"] == overloads["results"]
+    assert {r["signature"].rstrip(";") for r in overloads["results"]} == {
+        "void SetHF32(bool)", "void SetHF32(int mode)"}
     assert {entry["line_no"] for entry in overloads["results"]} == {15, 47}
     assert overloads["cann_version"] == "8.3.RC1"
     assert sample(card)["outputs"][0]["shape"] == [1, 1, 1]
+
+
+def test_only_api_declarations_and_reviewed_cards_reach_prepare_and_lookup(task, index):
+    material = [collect_knowledge(task_card(*task, ""), index)]
+    for mode, query in [("symbol", "SetHF32"), ("search", "Matmul SetHF32"),
+                        ("example", "Matmul"), ("error", "507014")]:
+        material.append(lookup(index, mode, query))
+    material.append(lookup(index, "symbol", "InlineApi"))
+    assert "void Run()" in material[-1]["results"][0]["signature"]
+    assert "PRIVATE_SOLUTION" not in json.dumps(material)
+    assert "abs_path" not in json.dumps(material)
+    assert lookup(index, "example", "DataCopyPad")["results"][0]["source_path"].startswith("02_")
+    assert lookup(index, "error", "507014")["results"][0]["section"].startswith("507014")
+
+
+def test_target_sdk_replaces_stale_overload_without_exposing_header_body(tmp_path, index, monkeypatch):
+    toolkit = tmp_path / "toolkit"
+    header = toolkit / "ascendc/include/highlevel_api/lib/matrix/matmul/test_api.h"
+    header.parent.mkdir(parents=True)
+    header.write_text("// PRIVATE_SOLUTION\ninline void SetHF32(float f) { PRIVATE_SOLUTION(); }\n")
+    (toolkit / "version.cfg").write_text("version=9.0.RC1\n")
+    monkeypatch.setenv("ASCEND_TOOLKIT_HOME", str(toolkit))
+    local = pin_index(Path(index["path"]))
+    result = lookup(local, "symbol", "SetHF32")
+    assert result["target_version"] == "9.0.RC1" and result["cann_version"] == "8.3.RC1"
+    first = result["results"][0]
+    assert first["origin"] == "target_header" and first["cann_version"] == "9.0.RC1"
+    assert "SetHF32(float f)" in first["signature"]
+    assert "SetHF32(bool)" not in json.dumps(result) and "PRIVATE_SOLUTION" not in json.dumps(result)
 
 
 def test_missing_index_falls_back_to_cards(tmp_path: Path):
@@ -99,6 +135,24 @@ def test_missing_index_falls_back_to_cards(tmp_path: Path):
     assert result["fallback_cards"][0]["source_path"].endswith(".md")
     unmatched = lookup(missing, "symbol", "UnrelatedUnknownSymbol")
     assert not unmatched["card_match"] and unmatched["available_cards"]
+
+
+def test_profile_uses_resolved_inputs_and_only_the_reference_entrypoint(task):
+    root, definition = task
+    definition.update(reference="def make(x): return torch.mm(x, x)\ndef run(x, y): return torch.abs(x)")
+    definition["inputs"]["y"] = {"shape": None, "dtype": None}
+    rows = [
+        {"uuid": "a", "axes": {"K": 3}, "inputs": {"x": {"type": "random", "dtype": None, "shape": None}}},
+        {"uuid": "b", "inputs": {"x": {"type": "random", "dtype": "float16", "shape": [16]},
+                                 "y": {"type": "scalar", "value": 0}}},
+    ]
+    (root / "workload.jsonl").write_text("\n".join(json.dumps(row) for row in rows))
+    card = task_card(root, definition, "")
+    profile = card["profile"]
+    assert card["operations"] == ["Abs"]
+    assert profile["omitted"] == {"y": 1} and profile["inputs"]["y"][0]["values"] == [0]
+    assert [(g["dtype"], g["rank"], g["numel"]) for g in profile["inputs"]["x"]] == [
+        ("float32", 3, [9, 9]), ("float16", 1, [16, 16])]
 
 
 def test_branch_sides_old_failures_neighbors_and_missing_cases(task):
@@ -175,6 +229,7 @@ def test_compiler_notes_preserve_overloads_but_line_drift_is_not_progress(tmp_pa
     assert "second" not in error["first_error"]
     assert "tile.SetHF32" in error["call_site"]
     assert len(error["lookup"]["results"]) == 2
+    assert "PRIVATE_SOLUTION" not in json.dumps(error)
     assert error["options"] and error["arguments"]
 
 
@@ -575,6 +630,28 @@ def candidate(task: Path):
     (task / "sources/main.py").write_text("def run(x): return x")
     artifacts.save(task / "solution_spec.json", {"name": "test", "definition": "DifferentTitle",
                    "entry_point": "sources/main.py::run", "sources": [{"path": "sources/main.py"}]})
+
+
+@pytest.mark.parametrize("method, paths", [
+    ("cmake", ["op_host/host.cpp", "op_kernel/kernel.cpp"]),
+    ("bisheng", ["kernel.asc"]),
+])
+def test_build_preflight_accepts_both_layouts_and_ignores_undeclared_drafts(task, tmp_path, method, paths):
+    workspace, _ = task
+    candidate(workspace)
+    spec = artifacts.read(workspace / "solution_spec.json")
+    spec["spec"] = {"build_method": method}
+    (workspace / "sources/unused.cpp").write_text("// SEAM_TODO")
+    for name in paths:
+        path = workspace / "sources" / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("void launch();")
+        spec["sources"].append({"path": "sources/" + name})
+    artifacts.save(workspace / "solution_spec.json", spec)
+    result = artifacts.freeze(tmp_path / "controlled", workspace, "t", "", None)
+    payload = artifacts.read(Path(result["version"]["snapshot"]) / "solution.json")
+    assert payload["spec"]["build_method"] == method
+    assert [s["path"] for s in payload["sources"]] == ["main.py", *paths]
 
 
 def test_cpu_reference_detects_indirect_alias_and_requires_independent_validation(task, tmp_path):
