@@ -52,8 +52,10 @@ def probe(root: Path, out: Path, jobs: int) -> None:
         src = out / f"{name}-{line}-{dtype}.cpp"
         obj = src.with_suffix(".o")
         spec = ", ".join([f"const LocalTensor<{dtype}>&"] * arity + ["const int32_t&"])
-        src.write_text('#include "kernel_operator.h"\n'
-                       f"namespace AscendC {{ template __aicore__ void {name}<{dtype}>({spec}); }}\n")
+        src.write_text(
+            '#include "kernel_operator.h"\n'
+            f"namespace AscendC {{ template __aicore__ void {name}<{dtype}>({spec}); }}\n"
+        )
         proc = subprocess.run([*args, "-c", str(src), "-o", str(obj)], cwd=out,
                               capture_output=True, text=True, timeout=60)
         src.with_suffix(".stderr").write_text(proc.stderr)
@@ -77,7 +79,10 @@ def probe(root: Path, out: Path, jobs: int) -> None:
                "headers": header_hashes(root), "rows": rows}
     (out / "command.json").write_text(json.dumps(args) + "\n")
     (out / "summary.json").write_text(json.dumps(payload, indent=2) + "\n")
-    print(len(rows), "overloads,", len(pairs), "checks,", sum(len(row["compiled"]) for row in rows), "compiled")
+    print(
+        len(rows), "overloads,", len(pairs), "checks,",
+        sum(len(row["compiled"]) for row in rows), "compiled",
+    )
 
 
 if __name__ == "__main__":

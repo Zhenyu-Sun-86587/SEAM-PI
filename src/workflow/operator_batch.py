@@ -42,7 +42,8 @@ def collect(run: Path, code: int) -> dict:
             timeout = json.loads(path.read_text())
             row["timeouts"].append({
                 "action": timeout["action"], "record": str(path.relative_to(run)),
-                "version_id": timeout["version_id"], "candidate_sha256": timeout["candidate_sha256"],
+                "version_id": timeout["version_id"],
+                "candidate_sha256": timeout["candidate_sha256"],
             })
         files = [*root.glob("probes/fast-*/observation.json"),
                  *root.glob("evaluations/iteration-*/eval-*/observation.json")]

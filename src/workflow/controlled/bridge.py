@@ -9,7 +9,9 @@ import time
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from eval.npu_pool import acquire_npu, is_auto_device, mark_card_cooldown, parse_cards, run_with_pg_timeout
+from eval.npu_pool import (
+    acquire_npu, is_auto_device, mark_card_cooldown, parse_cards, run_with_pg_timeout,
+)
 from workflow.operator_benchmark import _prepare_evaluation_runtime, evaluate_and_summarize_operator
 
 from .artifacts import (

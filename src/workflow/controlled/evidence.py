@@ -35,7 +35,8 @@ def compile_error(log: str, solution: Path, index: dict) -> dict:
                     call = code[n]
                     break
     symbol = re.search(
-        r"(?:call to|member named|unknown type name|identifier|overload for|constructor for initialization of|"
+        r"(?:call to|member named|unknown type name|identifier|overload for|"
+        r"constructor for initialization of|"
         r"no template named|use of class template|"
         r"function(?= ['‘\x60])) ['‘\x60]?([\w:]+)",
         first,

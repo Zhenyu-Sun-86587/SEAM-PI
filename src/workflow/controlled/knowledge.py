@@ -21,14 +21,18 @@ _HEADER = re.compile(
 )
 _COMMON = (
     "DataCopy", "DataCopyPad", "DataCopyParams", "DataCopyExtParams", "DataCopyPadParams",
-    "DataCopyPadExtParams", "Cast", "TPipe", "TPosition", "QuePosition", "TQue", "TQueBind", "TBuf", "GlobalTensor",
+    "DataCopyPadExtParams", "Cast", "TPipe", "TPosition", "QuePosition",
+    "TQue", "TQueBind", "TBuf", "GlobalTensor",
     "LocalTensor", "GetBlockIdx", "GetBlockNum", "HardEvent", "TEventID", "pipe_t",
     "SetFlag", "WaitFlag", "PipeBarrier",
     "PlatformAscendC", "PlatformAscendCManager",
     "aclrtGetDevice", "aclrtGetDeviceInfo", "aclrtDevAttr", "aclError", "ACL_SUCCESS",
 )
-_MATRIX = ("Matmul", "MatmulType", "CubeFormat", "LayoutMode", "TCubeTiling", "MultiCoreMatmulTiling", "MatmulApiTiling",
-           "SetHF32", "SetHF32Mode", "SetHF32TransMode", "SetTail", "SyncAll")
+_MATRIX = (
+    "Matmul", "MatmulType", "CubeFormat", "LayoutMode", "TCubeTiling",
+    "MultiCoreMatmulTiling", "MatmulApiTiling",
+    "SetHF32", "SetHF32Mode", "SetHF32TransMode", "SetTail", "SyncAll",
+)
 _DEVICE_TYPES = {"float16": ("half", "__clang_cce_runtime_wrapper.h"),
                  "bfloat16": ("bfloat16_t", "__clang_cce_types.h")}
 
@@ -105,7 +109,9 @@ def _device_types(index: dict, names: list[str]) -> list[dict]:
         if len(headers) != 1:
             continue
         header = headers[0]
-        for line_no, line in enumerate(header.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        for line_no, line in enumerate(
+            header.read_text(encoding="utf-8", errors="replace").splitlines(), 1
+        ):
             if re.fullmatch(rf"typedef\s+\w+\s+{name};", line.strip()):
                 result.append({"name": name, "kind": "alias", "scope": "CCE device",
                                "header_path": str(header.relative_to(root)), "line_no": line_no,
@@ -125,14 +131,18 @@ def _device_types(index: dict, names: list[str]) -> list[dict]:
         found = re.search(r"(?m)^namespace AscendC \{\s*(" + pattern + ")", content)
         if found:
             result.append({"name": name, "kind": kind, "scope": "AscendC",
-                           "header_path": str(header.relative_to(root)), "line_no": content.count("\n", 0, found.start(1)) + 1,
-                           "signature": found[1], "origin": "target_header", "cann_version": index["target_version"]})
+                           "header_path": str(header.relative_to(root)),
+                           "line_no": content.count("\n", 0, found.start(1)) + 1,
+                           "signature": found[1], "origin": "target_header",
+                           "cann_version": index["target_version"]})
 
     def add(header: Path, text: str, offset: int, name: str, kind: str, signature: str,
             scope: str = "AscendC", partial: bool = False) -> None:
         result.append({"name": name, "kind": kind, "scope": scope, "partial": partial,
-                       "header_path": str(header.relative_to(root)), "line_no": text.count("\n", 0, offset) + 1,
-                       "signature": signature, "origin": "target_header", "cann_version": index["target_version"]})
+                       "header_path": str(header.relative_to(root)),
+                       "line_no": text.count("\n", 0, offset) + 1,
+                       "signature": signature, "origin": "target_header",
+                       "cann_version": index["target_version"]})
 
     header = base / "kernel_tensor_base.h"
     if "TEventID" in names and header.is_file():
@@ -145,8 +155,10 @@ def _device_types(index: dict, names: list[str]) -> list[dict]:
     # SetFlag, WaitFlag, TPipe and PipeBarrier refer to distinct event and
     # pipeline types. Only unconditional members are included.
     for name, filename, pattern, scope in (
-        ("HardEvent", "kernel_event.h", r"^(enum class HardEvent : \w+)\s*\{([^{};]*)\};", "AscendC"),
-        ("pipe_t", "cce_aicore_intrinsics.h", r"^(typedef enum)\s*\{([^{};]*)\}\s*pipe_t;", "CCE device"),
+        ("HardEvent", "kernel_event.h",
+         r"^(enum class HardEvent : \w+)\s*\{([^{};]*)\};", "AscendC"),
+        ("pipe_t", "cce_aicore_intrinsics.h",
+         r"^(typedef enum)\s*\{([^{};]*)\}\s*pipe_t;", "CCE device"),
     ):
         if name not in names:
             continue
@@ -172,12 +184,16 @@ def _device_types(index: dict, names: list[str]) -> list[dict]:
     header = include / "highlevel_api/impl/matmul/utils/matmul_type_def.h"
     if "MatmulType" in names and header.is_file():
         text = header.read_text(errors="replace")
-        match = re.search(r"(?m)^template\s*<\s*TPosition\s+\w+,\s*CubeFormat\s+\w+,\s*typename\s+\w+"
-                          r"(?:,\s*(?:bool|LayoutMode|TPosition)\s+\w+(?:\s*=\s*[\w:]+)?)*\s*>"
-                          r"\s*(struct MatmulType)\s*(?=\{)", text)
+        match = re.search(
+            r"(?m)^template\s*<\s*TPosition\s+\w+,\s*CubeFormat\s+\w+,\s*typename\s+\w+"
+            r"(?:,\s*(?:bool|LayoutMode|TPosition)\s+\w+(?:\s*=\s*[\w:]+)?)*\s*>"
+            r"\s*(struct MatmulType)\s*(?=\{)", text,
+        )
         if match:
-            add(header, text, match.start(1), "MatmulType", "struct", " ".join(match[0].split()) + ";",
-                partial=True)
+            add(
+                header, text, match.start(1), "MatmulType", "struct",
+                " ".join(match[0].split()) + ";", partial=True,
+            )
     return result
 
 
@@ -202,7 +218,8 @@ def _host_runtime(index: dict, names: list[str]) -> list[dict]:
                     result.append({"name": name, "kind": kind, "header_path": rel,
                                    "line_no": text.count("\n", 0, match.start()) + 1,
                                    "signature": match[0], "scope": "Host <acl/acl.h>",
-                                   "origin": "target_header", "cann_version": index["target_version"]})
+                                   "origin": "target_header",
+                                   "cann_version": index["target_version"]})
     rel = "include/acl/acl_rt.h"
     header = Path(index["toolkit"]) / rel
     requested = {"aclrtGetDevice", "aclrtGetDeviceInfo", "aclrtDevAttr"}.intersection(names)
@@ -228,14 +245,19 @@ def _host_runtime(index: dict, names: list[str]) -> list[dict]:
             signature = " ".join(match[0].split())
             kind = "func"
         result.append({"name": name, "kind": kind, "header_path": rel,
-                       "line_no": text.count("\n", 0, match.end() if kind == "enum" else match.start()) + 1,
-                       "signature": signature, "scope": "Host <acl/acl.h>", "partial": kind == "enum",
+                       "line_no": text.count(
+                           "\n", 0, match.end() if kind == "enum" else match.start()
+                       ) + 1,
+                       "signature": signature, "scope": "Host <acl/acl.h>",
+                       "partial": kind == "enum",
                        "origin": "target_header", "cann_version": index["target_version"]})
     return result
 
 
 def _public_header(path: Path):
-    if path.stem.endswith("_impl") or {"impl", "op_kernel", "op_host", "examples"}.intersection(path.parts):
+    if path.stem.endswith("_impl") or {"impl", "op_kernel", "op_host", "examples"}.intersection(
+        path.parts
+    ):
         return None
     return _HEADER.fullmatch(str(path))
 
@@ -324,7 +346,10 @@ def _declarations(index: dict, names: list[str], *, namespace: str = "") -> list
         not d["header_path"].endswith("_intf.h"), d["header_path"], d["line_no"],
     )):
         # Host tiling namespaces can alias half to double outside device builds.
-        if item["kind"] == "alias" and item["name"] in {"half", "bfloat16_t"} and not item.get("scope"):
+        if (
+            item["kind"] == "alias" and item["name"] in {"half", "bfloat16_t"}
+            and not item.get("scope")
+        ):
             continue
         if item["name"] == "TPosition":
             if item["header_path"].endswith("/matmul_tiling_base.h"):
@@ -336,7 +361,9 @@ def _declarations(index: dict, names: list[str], *, namespace: str = "") -> list
                 item["scope"] = "matmul_tiling"
             elif item["header_path"].endswith("/matmul_config.h"):
                 item["scope"] = "global"
-        if namespace and item["name"] in {"CubeFormat", "LayoutMode", "MatmulType", "HardEvent", "TEventID", "pipe_t"}:
+        if namespace and item["name"] in {
+            "CubeFormat", "LayoutMode", "MatmulType", "HardEvent", "TEventID", "pipe_t"
+        }:
             if item.get("scope") != namespace:
                 continue
         if item["name"].lower() in exact and item["name"] not in names:
@@ -412,7 +439,9 @@ def lookup(index: dict, mode: str, query: str) -> dict:
         raise ValueError("expected a symbol, example, search or error query")
     terms = re.findall(r"[A-Za-z0-9_]+", query.split("::")[-1] if mode == "symbol" else query)
     namespace = query.rpartition("::")[0] if mode == "symbol" and len(terms) == 1 else ""
-    symbols = _declarations(index, terms, namespace=namespace) if mode in {"symbol", "search"} else []
+    symbols = (
+        _declarations(index, terms, namespace=namespace) if mode in {"symbol", "search"} else []
+    )
     if mode == "symbol" and not symbols and len(terms) == 1:
         # The index stores inline members inside the owning class, not always as
         # standalone functions. Reuse its already filtered public declaration.
@@ -482,7 +511,9 @@ def collect_knowledge(card: dict, index: dict) -> dict:
     return {
         "index_version": index["version"], "target_version": index["target_version"],
         "cards_version": index["cards_version"],
-        "device_scalar_types": {t: name for t, (name, _) in _DEVICE_TYPES.items() if name in device_aliases},
+        "device_scalar_types": {
+            t: name for t, (name, _) in _DEVICE_TYPES.items() if name in device_aliases
+        },
         "missing_symbols": [n for n in names if n.lower() not in present],
         "declarations": declarations,
         "cards": [c for c in _cards() if c["section"].startswith(tuple(topics))],

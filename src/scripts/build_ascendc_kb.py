@@ -38,7 +38,8 @@ ASCENDC_API_RE = re.compile(
     r"DataCopyPadExtParams|DataCopyExtParams|DataCopyPad|DataCopy|"
     r"MatmulImpl|MatmulConfig|MatmulApiTiling|MultiCoreMatmulTiling|TCubeTiling|Matmul|"
     r"SetHF32TransMode|SetHF32Mode|SetHF32|"
-    r"CrossCoreSetFlag|CrossCoreWaitFlag|SyncAll|FetchEventID|ReleaseEventID|SetFlag|WaitFlag|PipeBarrier|"
+    r"CrossCoreSetFlag|CrossCoreWaitFlag|SyncAll|"
+    r"FetchEventID|ReleaseEventID|SetFlag|WaitFlag|PipeBarrier|"
     r"ReduceMax|ReduceSum|ReduceMin|SoftMax|Cast|Sort|TopK|Gather|Scatter|SetAtomicAdd|"
     r"TQue|TPipe|TBuf|OpDef|BEGIN_TILING_DATA_DEF|GET_TILING_DATA|PlatformAscendC"
     r")\b"
@@ -51,7 +52,10 @@ TARGET_HEADER_SUBDIRS = ("tikcpp", "register", "tiling", "aclnn")
 
 ERROR_CODE_RE = re.compile(r"\b(507014|507015|507033|507034|507035|500002|107020)\b")
 CAMEL_SPLIT_RE = re.compile(r"([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])")
-STRUCT_CLASS_RE = re.compile(r"^\s*(?:template\s*<[^>]*>\s*)?(struct|class)\s+(?:[A-Z0-9_]+\s+)*([A-Za-z_][A-Za-z0-9_]*)\b")
+STRUCT_CLASS_RE = re.compile(
+    r"^\s*(?:template\s*<[^>]*>\s*)?(struct|class)\s+"
+    r"(?:[A-Z0-9_]+\s+)*([A-Za-z_][A-Za-z0-9_]*)\b"
+)
 ENUM_RE = re.compile(r"^\s*enum(?:\s+class)?\s+([A-Za-z_][A-Za-z0-9_]*)\b")
 MACRO_RE = re.compile(r"^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)")
 ALIAS_RE = re.compile(
@@ -63,7 +67,10 @@ FUNC_RE = re.compile(
     r"virtual|ASCENDC_INLINE|GE_FUNC_DEV_VISIBILITY)\s+)*"
     r"(?:(?:const\s+)?[A-Za-z_][A-Za-z0-9_:<> ,*&]*?\s+)([A-Za-z_][A-Za-z0-9_]*)\s*\("
 )
-CONTROL_KEYWORDS = {"if", "for", "while", "switch", "catch", "return", "sizeof", "alignof", "decltype", "static_assert"}
+CONTROL_KEYWORDS = {
+    "if", "for", "while", "switch", "catch", "return",
+    "sizeof", "alignof", "decltype", "static_assert",
+}
 
 
 def expand_tokens(text: str) -> str:
@@ -109,7 +116,10 @@ def detect_cann_version(cann_root: Path | None) -> str:
     if not cann_root:
         return "unknown"
     # CANN 9 installs its manifest below the host architecture directory.
-    for base in (cann_root, cann_root / f"{platform.machine()}-linux", cann_root.parent, cann_root.parent.parent):
+    for base in (
+        cann_root, cann_root / f"{platform.machine()}-linux",
+        cann_root.parent, cann_root.parent.parent,
+    ):
         for cfg in ("version.cfg", "ascend_toolkit_install.info", "version.info"):
             p = base / cfg
             if p.is_file():
@@ -151,7 +161,9 @@ def _leading_comment(lines: list[str], idx: int, max_lines: int = 5) -> list[str
     return result
 
 
-def _collect_brace_block(lines: list[str], start: int, max_lines: int = 60, max_chars: int = 2400) -> tuple[str, int]:
+def _collect_brace_block(
+    lines: list[str], start: int, max_lines: int = 60, max_chars: int = 2400,
+) -> tuple[str, int]:
     """Collect a balanced {...}; C++ block starting at line `start`."""
     collected: list[str] = []
     depth = 0
@@ -195,7 +207,10 @@ def extract_cpp_symbols(header_path: Path, relpath: str, cann_version: str) -> l
     while i < n:
         line = lines[i]
         stripped = line.strip()
-        if not stripped or stripped.startswith("//") or stripped.startswith("/*") or stripped.startswith("*"):
+        if (
+            not stripped or stripped.startswith("//")
+            or stripped.startswith("/*") or stripped.startswith("*")
+        ):
             i += 1
             continue
 
@@ -204,7 +219,10 @@ def extract_cpp_symbols(header_path: Path, relpath: str, cann_version: str) -> l
         if m_mac:
             name = m_mac.group(1)
             # Skip include guards (*_H, *_HPP, *_INCLUDED)
-            if not (name.endswith(("_H", "_H_", "_HPP", "_HPP_", "_INCLUDED")) or name.startswith("__")):
+            if not (
+                name.endswith(("_H", "_H_", "_HPP", "_HPP_", "_INCLUDED"))
+                or name.startswith("__")
+            ):
                 block = [line.rstrip()]
                 j = i
                 while block[-1].endswith("\\") and j + 1 < n and len(block) < 12:
@@ -367,7 +385,9 @@ def _split_long_markdown(body: str, max_chars: int = 1600) -> list[str]:
     return chunks or [body]
 
 
-def chunk_markdown(path: Path, tier: str, weight: float, base_dir: Path | None = None) -> list[dict]:
+def chunk_markdown(
+    path: Path, tier: str, weight: float, base_dir: Path | None = None,
+) -> list[dict]:
     """Clean and split a Markdown document into self-contained heading sections."""
     try:
         raw = path.read_text(encoding="utf-8", errors="replace")
@@ -406,7 +426,9 @@ def chunk_markdown(path: Path, tier: str, weight: float, base_dir: Path | None =
     if any(l.strip() for l in cur_lines):
         sections.append((cur_section, cur_line, cur_lines))
 
-    rel = str(path.relative_to(base_dir)) if base_dir and path.is_relative_to(base_dir) else str(path)
+    rel = (
+        str(path.relative_to(base_dir)) if base_dir and path.is_relative_to(base_dir) else str(path)
+    )
     abs_p = str(path.resolve())
     docs: list[dict] = []
     for sec_title, start_line, sec_lines in sections:
@@ -431,7 +453,9 @@ def chunk_markdown(path: Path, tier: str, weight: float, base_dir: Path | None =
     return docs
 
 
-def chunk_rst_or_text(path: Path, tier: str, weight: float, base_dir: Path | None = None) -> list[dict]:
+def chunk_rst_or_text(
+    path: Path, tier: str, weight: float, base_dir: Path | None = None,
+) -> list[dict]:
     """Chunk Sphinx .rst or plain .txt official docs by underlined headings."""
     try:
         raw = path.read_text(encoding="utf-8", errors="replace")
@@ -470,7 +494,9 @@ def chunk_rst_or_text(path: Path, tier: str, weight: float, base_dir: Path | Non
     if any(l.strip() for l in cur_lines):
         sections.append((cur_section, cur_line, cur_lines))
 
-    rel = str(path.relative_to(base_dir)) if base_dir and path.is_relative_to(base_dir) else str(path)
+    rel = (
+        str(path.relative_to(base_dir)) if base_dir and path.is_relative_to(base_dir) else str(path)
+    )
     abs_p = str(path.resolve())
     docs: list[dict] = []
     for sec_title, start_line, sec_lines in sections:
@@ -495,7 +521,9 @@ def chunk_rst_or_text(path: Path, tier: str, weight: float, base_dir: Path | Non
     return docs
 
 
-def chunk_doc_file(path: Path, tier: str, weight: float, base_dir: Path | None = None) -> list[dict]:
+def chunk_doc_file(
+    path: Path, tier: str, weight: float, base_dir: Path | None = None,
+) -> list[dict]:
     if path.suffix.lower() in (".md", ".markdown"):
         return chunk_markdown(path, tier=tier, weight=weight, base_dir=base_dir)
     return chunk_rst_or_text(path, tier=tier, weight=weight, base_dir=base_dir)
@@ -512,7 +540,9 @@ def _strip_license_header(text: str) -> str:
             break
     if start > 0:
         head_low = "\n".join(lines[:start]).lower()
-        if any(k in head_low for k in ("copyright", "license", "spdx", "apache", "huawei", "mulan")):
+        if any(
+            k in head_low for k in ("copyright", "license", "spdx", "apache", "huawei", "mulan")
+        ):
             return "\n".join(lines[start:]).strip()
     return text.strip()
 
@@ -549,7 +579,9 @@ def extract_example_entry(path: Path, raw_examples_dir: Path) -> dict | None:
         op_name = path.stem
 
     apis = sorted(set(ASCENDC_API_RE.findall(raw)))[:20]
-    cleaned = _strip_license_header(raw) if path.suffix.lower() not in (".md", ".rst") else raw.strip()
+    cleaned = (
+        _strip_license_header(raw) if path.suffix.lower() not in (".md", ".rst") else raw.strip()
+    )
     preview = cleaned[:550]
     return {
         "repo": repo,
@@ -665,16 +697,24 @@ def build_kb(
     # 1. Distilled T0/T1 reference cards
     if cards_dir.is_dir():
         for md in sorted(cards_dir.glob("*.md")):
-            tier = "T1_card" if "(T1)" in md.read_text(encoding="utf-8", errors="replace")[:200] else "T0_card"
+            tier = (
+                "T1_card"
+                if "(T1)" in md.read_text(encoding="utf-8", errors="replace")[:200]
+                else "T0_card"
+            )
             weight = 1.5 if tier == "T0_card" else 1.35
             all_docs.extend(chunk_markdown(md, tier=tier, weight=weight, base_dir=REPO_ROOT))
-            indexed_sources.append(str(md.relative_to(REPO_ROOT)) if md.is_relative_to(REPO_ROOT) else str(md))
+            indexed_sources.append(
+                str(md.relative_to(REPO_ROOT)) if md.is_relative_to(REPO_ROOT) else str(md)
+            )
 
     # 2. Existing repo .skills (opt-in)
     if include_skills:
         for skill in DEFAULT_SKILLS:
             if skill.is_file():
-                all_docs.extend(chunk_markdown(skill, tier="T0_skill", weight=1.45, base_dir=REPO_ROOT))
+                all_docs.extend(
+                    chunk_markdown(skill, tier="T0_skill", weight=1.45, base_dir=REPO_ROOT)
+                )
                 indexed_sources.append(str(skill.relative_to(REPO_ROOT)))
 
     # 3. Auto-discovered official raw docs under knowledge/ascendc_8.3rc1/raw_docs/
@@ -687,7 +727,9 @@ def build_kb(
                 continue
             if doc_file.suffix.lower() not in RAW_DOC_EXTS:
                 continue
-            all_docs.extend(chunk_doc_file(doc_file, tier="official_doc", weight=1.2, base_dir=raw_docs_dir))
+            all_docs.extend(
+                chunk_doc_file(doc_file, tier="official_doc", weight=1.2, base_dir=raw_docs_dir)
+            )
             raw_doc_files += 1
 
     # 4. Optional additional official Markdown/RST docs (--extra-docs)
@@ -700,7 +742,9 @@ def build_kb(
         elif extra.is_dir():
             for doc_file in sorted(extra.rglob("*")):
                 if doc_file.is_file() and doc_file.suffix.lower() in RAW_DOC_EXTS:
-                    all_docs.extend(chunk_doc_file(doc_file, tier="official_doc", weight=1.15, base_dir=extra))
+                    all_docs.extend(
+                        chunk_doc_file(doc_file, tier="official_doc", weight=1.15, base_dir=extra)
+                    )
                     extra_doc_files += 1
 
     # 5. Official operator libraries & examples under knowledge/ascendc_8.3rc1/raw_examples/
@@ -785,7 +829,8 @@ def build_kb(
             CREATE INDEX idx_examples_op_lower ON examples(op_name_lower);
             CREATE INDEX idx_examples_repo ON examples(repo);
             CREATE VIRTUAL TABLE examples_fts USING fts5(
-                repo, op_name, role, rel_path, api_calls, preview, tokens, content='examples', content_rowid='id'
+                repo, op_name, role, rel_path, api_calls, preview, tokens,"""
+            """ content='examples', content_rowid='id'
             );
             """
         )
@@ -794,7 +839,8 @@ def build_kb(
             tokens = expand_tokens(f"{sym['name']} {sym['header_path']} {sym['signature']}")
             cur.execute(
                 """
-                INSERT INTO symbols(name, name_lower, kind, header_path, abs_path, line_no, cann_version, signature, tokens)
+                INSERT INTO symbols(name, name_lower, kind, header_path,"""
+                """ abs_path, line_no, cann_version, signature, tokens)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
@@ -805,10 +851,13 @@ def build_kb(
         cur.execute("INSERT INTO symbols_fts(symbols_fts) VALUES('rebuild')")
 
         for doc in all_docs:
-            tokens = expand_tokens(f"{doc['title']} {doc['section']} {doc['error_codes']} {doc['body']}")
+            tokens = expand_tokens(
+                f"{doc['title']} {doc['section']} {doc['error_codes']} {doc['body']}"
+            )
             cur.execute(
                 """
-                INSERT INTO docs(doc_id, title, section, tier, weight, source_path, abs_path, line_no, error_codes, body, tokens)
+                INSERT INTO docs(doc_id, title, section, tier, weight,"""
+                """ source_path, abs_path, line_no, error_codes, body, tokens)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
@@ -820,10 +869,14 @@ def build_kb(
         cur.execute("INSERT INTO docs_fts(docs_fts) VALUES('rebuild')")
 
         for ex in all_examples:
-            tokens = expand_tokens(f"{ex['repo']} {ex['op_name']} {ex['role']} {ex['rel_path']} {ex['api_calls']} {ex['preview']}")
+            tokens = expand_tokens(
+                f"{ex['repo']} {ex['op_name']} {ex['role']} "
+                f"{ex['rel_path']} {ex['api_calls']} {ex['preview']}"
+            )
             cur.execute(
                 """
-                INSERT INTO examples(repo, op_name, op_name_lower, role, rel_path, abs_path, api_calls, preview, tokens)
+                INSERT INTO examples(repo, op_name, op_name_lower, role,"""
+                """ rel_path, abs_path, api_calls, preview, tokens)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
@@ -834,16 +887,22 @@ def build_kb(
         cur.execute("INSERT INTO examples_fts(examples_fts) VALUES('rebuild')")
 
         built_at = dt.datetime.now().isoformat(timespec="seconds")
-        # Cross-check symbols referenced in cards (`query_kb.py symbol <Name>`) against indexed local headers
+        # Cross-check symbols referenced in cards (`query_kb.py symbol <Name>`)
+        # against indexed local headers
         referenced_syms: list[str] = []
         for doc in all_docs:
-            for m in re.finditer(r"query_kb\.py\s+symbol\s+([A-Za-z_][A-Za-z0-9_:]*)", doc.get("body") or ""):
+            for m in re.finditer(
+                r"query_kb\.py\s+symbol\s+([A-Za-z_][A-Za-z0-9_:]*)", doc.get("body") or ""
+            ):
                 s_name = m.group(1).split("::")[-1]
                 if s_name not in referenced_syms:
                     referenced_syms.append(s_name)
         indexed_names_low = {s["name"].lower() for s in all_symbols}
         verified_card_syms = [s for s in referenced_syms if s.lower() in indexed_names_low]
-        missing_card_syms = [s for s in referenced_syms if s.lower() not in indexed_names_low] if all_symbols else []
+        missing_card_syms = (
+            [s for s in referenced_syms if s.lower() not in indexed_names_low]
+            if all_symbols else []
+        )
 
         manifest = {
             "built_at": built_at,
@@ -877,19 +936,42 @@ def build_kb(
 
     os.replace(tmp_db, output_db)
     manifest_path = output_db.parent / "manifest.json"
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
     return manifest
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", default=str(DEFAULT_OUTPUT_DB), help="output kb.sqlite path")
-    parser.add_argument("--cards-dir", default=str(DEFAULT_CARDS_DIR), help="directory of distilled Markdown cards")
-    parser.add_argument("--raw-docs-dir", default=str(DEFAULT_RAW_DOCS_DIR), help="directory of official raw docs (.md/.rst/.txt)")
-    parser.add_argument("--raw-examples-dir", default=str(DEFAULT_RAW_EXAMPLES_DIR), help="directory of official operator libraries & examples")
-    parser.add_argument("--cann-include", default="", help="local CANN toolkit root or include directory (auto-detected if omitted)")
+    parser.add_argument(
+        "--cards-dir",
+        default=str(DEFAULT_CARDS_DIR),
+        help="directory of distilled Markdown cards",
+    )
+    parser.add_argument(
+        "--raw-docs-dir",
+        default=str(DEFAULT_RAW_DOCS_DIR),
+        help="directory of official raw docs (.md/.rst/.txt)",
+    )
+    parser.add_argument(
+        "--raw-examples-dir",
+        default=str(DEFAULT_RAW_EXAMPLES_DIR),
+        help="directory of official operator libraries & examples",
+    )
+    parser.add_argument(
+        "--cann-include",
+        default="",
+        help="local CANN toolkit root or include directory (auto-detected if omitted)",
+    )
     parser.add_argument("--no-headers", action="store_true", help="skip CANN C++ header indexing")
-    parser.add_argument("--include-skills", action="store_true", help="also index legacy .skills markdown files (off by default to avoid duplicating cards 04/07)")
+    parser.add_argument(
+        "--include-skills",
+        action="store_true",
+        help="also index legacy .skills markdown files "
+             "(off by default to avoid duplicating cards 04/07)",
+    )
     parser.add_argument(
         "--extra-docs",
         action="append",

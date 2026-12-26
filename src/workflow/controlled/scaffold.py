@@ -120,7 +120,7 @@ def _sources(card: dict, namespace: str, op: str) -> tuple[dict[str, str], list[
     launch_args = ",\n            ".join(pointers)
     # NPUStream.h brings torch_npu's bundled ACL headers with the same guards
     # as the target toolkit. Establish the public SDK declarations first.
-    host = f'''#include <acl/acl.h>
+    host = (f'''#include <acl/acl.h>
 #include <ATen/ATen.h>
 #include <torch/library.h>
 #include "torch_npu/csrc/core/npu/NPUStream.h"
@@ -137,7 +137,8 @@ namespace {{
     auto stream = c10_npu::getCurrentNPUStream().stream(false);
     auto launch = [=]() -> int {{
         // GM_ADDR carries an address only. Keep argument order and types identical on both sides.
-        // SEAM_TODO: pack required dtype, non-tensor inputs, sizes, strides and tiling for the kernel ABI.
+        // SEAM_TODO: pack required dtype, non-tensor inputs,'''
+            f''' sizes, strides and tiling for the kernel ABI.
         return ACLRT_LAUNCH_KERNEL(seam_kernel)(block_dim, stream,
             {launch_args}, SEAM_TODO);
     }};
@@ -152,7 +153,7 @@ TORCH_LIBRARY_IMPL({namespace}, {dispatch}, m) {{
     m.impl("{op}", TORCH_FN(run_npu));
 }}
 }}
-'''
+''')
     kernel = f'''#include "kernel_operator.h"
 
 using namespace AscendC;
