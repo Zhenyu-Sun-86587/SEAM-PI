@@ -14,6 +14,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import platform
 import re
 import sqlite3
 from pathlib import Path
@@ -58,7 +59,8 @@ ALIAS_RE = re.compile(
     r"|typedef\s+[^;]+?\b([A-Za-z_][A-Za-z0-9_]*)\s*;)\s*$"
 )
 FUNC_RE = re.compile(
-    r"^\s*(?:(?:__aicore__|__global__|__gm__|inline|static|constexpr|extern|virtual|ASCENDC_INLINE|GE_FUNC_DEV_VISIBILITY)\s+)*"
+    r"^\s*(?:(?:__aicore__|__global__|__gm__|__inout_pipe__\(\w+\)|inline|static|constexpr|extern|"
+    r"virtual|ASCENDC_INLINE|GE_FUNC_DEV_VISIBILITY)\s+)*"
     r"(?:(?:const\s+)?[A-Za-z_][A-Za-z0-9_:<> ,*&]*?\s+)([A-Za-z_][A-Za-z0-9_]*)\s*\("
 )
 CONTROL_KEYWORDS = {"if", "for", "while", "switch", "catch", "return", "sizeof", "alignof", "decltype", "static_assert"}
@@ -106,7 +108,8 @@ def detect_cann_root(explicit_include: str = "") -> Path | None:
 def detect_cann_version(cann_root: Path | None) -> str:
     if not cann_root:
         return "unknown"
-    for base in (cann_root, cann_root.parent, cann_root.parent.parent):
+    # CANN 9 installs its manifest below the host architecture directory.
+    for base in (cann_root, cann_root / f"{platform.machine()}-linux", cann_root.parent, cann_root.parent.parent):
         for cfg in ("version.cfg", "ascend_toolkit_install.info", "version.info"):
             p = base / cfg
             if p.is_file():

@@ -19,6 +19,13 @@ export function controlledPayload(raw: unknown, generation: number, field: Effor
   }
   const template: Data = { ...raw.chat_template_kwargs, enable_thinking: true, preserve_thinking: true }
   const payload: Data = { ...raw, chat_template_kwargs: template, max_tokens: generation }
+  // vLLM 0.35 aliases reasoning_content on chat but not /tokenize. Give
+  // both routes the same history, keeping the legacy field for older servers.
+  if (Array.isArray(raw.messages)) {
+    payload.messages = raw.messages.map(m =>
+      object(m) && m.role === 'assistant' && typeof m.reasoning_content === 'string' && m.reasoning == null
+        ? { ...m, reasoning: m.reasoning_content } : m)
+  }
   delete payload.max_completion_tokens // vLLM would prefer this over the host's max_tokens.
   delete template.thinking_token_budget
   // vLLM counts the forced reasoning end marker against generation, not the thinking budget.

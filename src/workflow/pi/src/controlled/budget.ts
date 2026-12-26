@@ -71,7 +71,7 @@ export class TaskBudget {
     return AbortSignal.any([signal, AbortSignal.timeout(Math.min(seconds * 1000, 2147483647))])
   }
   async measure<T>(action: Charge, count: number, oracle: boolean, signal: AbortSignal,
-                   run: (seconds: number, signal: AbortSignal) => Promise<T>,
+                   run: (seconds: number, signal: AbortSignal, onLease: (waiting: boolean) => void) => Promise<T>,
                    options: { investigation?: boolean; verificationProbes?: number; repairProbes?: number } = {}): Promise<T> {
     const { compileSeconds, fullSeconds, probeSeconds } = this.limits
     const seconds = action === 'compile' ? compileSeconds : action === 'probe' || action === 'independent' ? probeSeconds : fullSeconds
@@ -87,17 +87,44 @@ export class TaskBudget {
     if (remain.builds < Number(build) + (final ? 0 : 1) + (repair ? 2 : 0)) throw new Exhausted('build budget or verification reserve')
     if (remain.wallSeconds < wall + count * seconds) throw new Exhausted('wall time or verification reserve')
     if (action !== 'compile' && remain.deviceSeconds < reserved + count * seconds) throw new Exhausted('device time or verification reserve')
-    const time = Math.min(count * seconds, remain.wallSeconds - wall)
-    const deadline = AbortSignal.timeout(Math.min(time * 1000, 2147483647))
     const started = performance.now()
+    const finishBy = started + count * seconds * 1000
+    // Queueing is charged to wall and device budgets. Keep the
+    // verification reserves intact. Only the per-attempt clock pauses.
+    const latest = started + Math.min(remain.wallSeconds - wall, remain.deviceSeconds - reserved) * 1000
+    const deadline = new AbortController()
+    let timer: NodeJS.Timeout | undefined
+    let queued: number | undefined
+    const arm = (until: number) => {
+      clearTimeout(timer)
+      timer = setTimeout(() => deadline.abort(), Math.min(Math.max(0, until - performance.now()), 2147483647))
+      timer.unref()
+    }
+    const lease = (waiting: boolean) => {
+      if (deadline.signal.aborted || action === 'compile') return
+      if (waiting) {
+        queued = performance.now()
+        arm(latest)
+      } else if (queued !== undefined) {
+        arm(Math.min(latest, finishBy + (performance.now() - queued)))
+        queued = undefined
+      }
+    }
+    arm(finishBy)
     if (build) this.used.builds++
     if (oracle) this.commission.experiments += count
     try {
-      return await run(seconds, AbortSignal.any([signal, deadline]))
+      return await run(seconds, AbortSignal.any([signal, deadline.signal]), lease)
     } catch (error) {
-      if (deadline.aborted && !signal.aborted) throw new AttemptTimeout(`${action} time allocation exhausted`)
+      if (queued !== undefined) {
+        if (build) this.used.builds--
+        if (oracle) this.commission.experiments -= count
+        if (deadline.signal.aborted && !signal.aborted) throw new Exhausted('NPU lease wait exhausted the available wall or device budget')
+      }
+      if (deadline.signal.aborted && !signal.aborted) throw new AttemptTimeout(`${action} time allocation exhausted`)
       throw error
     } finally {
+      clearTimeout(timer)
       if (action !== 'compile') this.used.deviceSeconds += (performance.now() - started) / 1000
     }
   }

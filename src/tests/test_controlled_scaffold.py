@@ -39,6 +39,10 @@ def test_scaffold_forwards_positional_none_and_returns_multiple_outputs(tmp_path
     info = create_scaffold(tmp_path, card, "Ascend910B3")
     assert all(p.read_bytes() == data for p, data in public.items())
     assert info["build_method"] == "cmake" and info["unresolved_inputs"] == []
+    assert info["device_api_namespace"] == "AscendC"
+    host = (tmp_path / "sources/op_host/host.cpp").read_text()
+    assert host.index("#include <acl/acl.h>") < host.index("NPUStream.h")
+    assert "using namespace AscendC;" in (tmp_path / "sources/op_kernel/kernel.cpp").read_text()
     assert "SEAM_TODO" in info["remaining_work"] and "#include" not in json.dumps(info)
     solution = tmp_path / "solution.json"
     assert not solution.exists()

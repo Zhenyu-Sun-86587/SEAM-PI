@@ -10,6 +10,8 @@ POLICY_PATH="$REPO_ROOT/docs/operator_constraints.example.json"
 OUTPUT_ROOT=""
 TASK_ROOT=""
 LEVELS=""
+WORKFLOW=kernelbench
+PYTHON_BIN="${SEAM_PYTHON:-$(command -v python3)}"
 operator_options=()
 
 usage() {
@@ -23,6 +25,10 @@ Options:
   --levels LIST               Comma-separated levels, e.g. level1,level2 (default: all)
   --count N                   Tasks per level (default: 5)
   --output-root DIR           Batch output/report directory
+  --workflow kernelbench|controlled   Workflow to launch (default: kernelbench)
+  --controlled-budget PATH    Controlled limits for each separate task
+  --controlled-kb PATH        Controlled SDK knowledge index
+  --python PATH               Python for the evaluation environment
   --operator-constraints PATH JSON API policy
   --provider NAME             Pi provider name
   --model NAME                Model ID
@@ -45,8 +51,10 @@ while [[ $# -gt 0 ]]; do
         --output-root) [[ $# -ge 2 ]] || { echo "--output-root requires a path" >&2; exit 2; }; OUTPUT_ROOT="$2"; shift 2 ;;
         --target-soc) [[ $# -ge 2 ]] || { echo "--target-soc requires a value" >&2; exit 2; }; TARGET_SOC="$2"; shift 2 ;;
         --operator-constraints) [[ $# -ge 2 ]] || { echo "--operator-constraints requires a path" >&2; exit 2; }; POLICY_PATH="$2"; shift 2 ;;
-        --provider|--model|--base-url|--api-key-env|--phase-timeout|--max-iter|--device)
+        --workflow) [[ ${2:-} == kernelbench || ${2:-} == controlled ]] || { echo 'Invalid --workflow' >&2; exit 2; }; WORKFLOW=$2; shift 2 ;;
+        --python|--controlled-budget|--controlled-kb|--provider|--model|--base-url|--api-key-env|--phase-timeout|--max-iter|--device)
             [[ -n ${2:-} ]] || { echo "$1 requires a value" >&2; exit 2; }
+            if [[ $1 == --python ]]; then PYTHON_BIN=$2; fi
             operator_options+=("$1" "$2"); shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -54,14 +62,15 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n "$TARGET_SOC" ]] || { echo "--target-soc is required" >&2; exit 2; }
+if [[ $WORKFLOW == controlled && ! -x "$PYTHON_BIN" ]]; then echo "Python not executable: $PYTHON_BIN" >&2; exit 2; fi
 KERNELBENCH_ROOT="$(cd "$KERNELBENCH_ROOT" 2>/dev/null && pwd -P)" || { echo "KernelBench root not found" >&2; exit 2; }
 [[ -f "$KERNELBENCH_ROOT/pyproject.toml" ]] || { echo "KernelBench root must contain pyproject.toml" >&2; exit 2; }
 if [[ -z "$TASK_ROOT" ]]; then TASK_ROOT="$KERNELBENCH_ROOT/data/kernel_generator"; fi
 TASK_ROOT="$(cd "$TASK_ROOT" 2>/dev/null && pwd -P)" || { echo "Task root not found" >&2; exit 2; }
 [[ -f "$POLICY_PATH" ]] || { echo "API policy not found: $POLICY_PATH" >&2; exit 2; }
 if [[ -z "$OUTPUT_ROOT" ]]; then OUTPUT_ROOT="$REPO_ROOT/operator_runs/batch_$(date '+%Y%m%d_%H%M%S')"; fi
-mkdir -p "$OUTPUT_ROOT"
-OUTPUT_ROOT="$(cd "$OUTPUT_ROOT" && pwd -P)"
+mkdir -p "$OUTPUT_ROOT" || exit 2
+OUTPUT_ROOT="$(cd "$OUTPUT_ROOT" && pwd -P)" || exit 2
 
 level_dirs=()
 if [[ -n "$LEVELS" ]]; then
@@ -78,6 +87,13 @@ fi
 ((${#level_dirs[@]} > 0)) || { echo "No level directories found under $TASK_ROOT" >&2; exit 2; }
 
 report="$OUTPUT_ROOT/operator_batch_report.md"
+if [[ $WORKFLOW == controlled ]]; then
+    manifest="$OUTPUT_ROOT/operator_batch.jsonl"
+    if [[ -e $report ]] || ! (set -C; : > "$manifest"); then
+        echo "Choose a new batch output directory. Existing results are preserved." >&2
+        exit 2
+    fi
+fi
 {
     echo "# SEAM 算子批量迁移报告"
     echo
@@ -87,21 +103,47 @@ report="$OUTPUT_ROOT/operator_batch_report.md"
     echo "- 每个 level: 前 $COUNT 个 task"
     echo "- Agent: Pi"
     echo
-    echo "| Level | Operator | Exit code | Log |"
-    echo "|---|---|---:|---|"
+    if [[ $WORKFLOW == controlled ]]; then
+        echo "| 题目 | 终态 | 原因 | 实报输出 / 预算扣费 / 缺用量请求数 | 编译次数 | 快测 | 全测 | 复验 | 日志 |"
+        echo "|---|---|---|---:|---:|---|---|---|---|"
+    else
+        echo "| Level | Operator | Exit code | Log |"
+        echo "|---|---|---:|---|"
+    fi
 } > "$report"
 
 failed=0
+total=0
 for level_dir in "${level_dirs[@]}"; do
     while IFS= read -r task; do
         [[ -n "$task" ]] || continue
         operator="$(basename "$task")"
         task_output="$OUTPUT_ROOT/$(basename "$level_dir")/$operator"
-        mkdir -p "$task_output"
+        mkdir -p "$task_output" || exit 2
+        run_options=()
+        if [[ $WORKFLOW == controlled ]]; then
+            task_output=$(mktemp -d "$task_output/trial-XXXXXXXX") || exit 2
+            run_options=(--workflow controlled --run-id "${task_output##*/}")
+            date -u +%s.%N > "$task_output/started" || exit 2
+        fi
+        total=$((total+1))
         log="$task_output/launcher.log"
-        args=("$task" "$KERNELBENCH_ROOT" --target-soc "$TARGET_SOC" --operator-output-dir "$task_output" --operator-constraints "$POLICY_PATH" "${operator_options[@]}")
+        args=("$task" "$KERNELBENCH_ROOT" --target-soc "$TARGET_SOC" --operator-output-dir "$task_output" --operator-constraints "$POLICY_PATH" "${run_options[@]}" "${operator_options[@]}")
         echo "Running $(basename "$level_dir")/$operator"
         if bash "$RUN_OPERATOR" "${args[@]}" >"$log" 2>&1; then code=0; else code=$?; fi
+        if [[ $WORKFLOW == controlled ]]; then
+            date -u +%s.%N > "$task_output/ended" || exit 2
+            printf "%s\n" "$code" > "$task_output/exitcode" || exit 2
+            if "$PYTHON_BIN" "$SCRIPT_DIR/operator_batch.py" "$manifest" "$task_output" "$code" >> "$report"; then
+                :
+            else
+                status=$?
+                [[ $status == 1 ]] || exit 2
+                failed=$((failed+1))
+            fi
+            if [[ $code == 130 || $code == 143 ]]; then exit "$code"; fi
+            continue
+        fi
         [[ "$code" -eq 0 ]] || failed=$((failed + 1))
         printf '| `%s` | `%s` | `%s` | `%s` |\n' "$(basename "$level_dir")" "$operator" "$code" "${log#$OUTPUT_ROOT/}" >> "$report"
     done < <(find "$level_dir" -mindepth 2 -maxdepth 2 -type f -name definition.json -print | sed 's#/definition.json$##' | sort | head -n "$COUNT")
@@ -109,8 +151,13 @@ done
 
 {
     echo
-    echo "- Total failed launchers: $failed"
+    if [[ $WORKFLOW == controlled ]]; then
+        echo "总计 $total 题，通过 $((total-failed)) 题，未交付 $failed 题。按题明细见 [JSONL](operator_batch.jsonl)。"
+    else
+        echo "- Total failed launchers: $failed"
+    fi
     echo "- Detailed logs and KernelBench outputs are under: \`$OUTPUT_ROOT\`"
 } >> "$report"
 echo "Report: $report"
+((total > 0)) || { echo "No task definitions found" >&2; exit 2; }
 ((failed == 0))

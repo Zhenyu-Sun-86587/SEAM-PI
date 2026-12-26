@@ -7,9 +7,9 @@ import os
 import shutil
 import time
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
-from eval.npu_pool import acquire_npu, is_auto_device, parse_cards, run_with_pg_timeout
+from eval.npu_pool import acquire_npu, is_auto_device, mark_card_cooldown, parse_cards, run_with_pg_timeout
 from workflow.operator_benchmark import _prepare_evaluation_runtime, evaluate_and_summarize_operator
 
 from .artifacts import (
@@ -103,11 +103,9 @@ def _device() -> str:
 
 
 def _lease(kind: str, owner: str, required_device: int | None = None):
-    # Full auto already acquires the same pool lock inside kernel_eval. Fixed
-    # IDs bypass that lock in legacy modes, so serialize them explicitly here.
+    # Both probes and full runs acquire here, so queue time is measured at
+    # the same boundary. Pass the resulting numeric ID to the evaluator.
     device = _device()
-    if is_auto_device(device) and kind == "full":
-        return contextlib.nullcontext(None)
     cards = None if is_auto_device(device) else [int(device)]
     if required_device is not None:
         if type(required_device) is not int or required_device not in (cards or parse_cards()):
@@ -116,6 +114,29 @@ def _lease(kind: str, owner: str, required_device: int | None = None):
             )
         cards = [required_device]
     return acquire_npu(cards=cards, kind=kind, owner=f"controlled:{owner}")
+
+
+@contextlib.contextmanager
+def _timed_lease(root: Path, kind: str, owner: str, *args, notify: bool = False):
+    start = time.monotonic()
+    acquired = device = None
+    try:
+        # FD 3 belongs to the private host bridge, never to the candidate
+        # subprocess. Only the controller can request the two lease markers.
+        if notify:
+            os.write(3, b"W")
+        with _lease(kind, owner, *args) as device:
+            acquired = time.monotonic()
+            if notify:
+                os.write(3, b"A")
+            yield device
+    finally:
+        end = time.monotonic()
+        entry = {"action": owner, "device": device, "ended_at": time.time(),
+                 "wait_ms": round(((acquired or end) - start) * 1000),
+                 "hold_ms": round((end - acquired) * 1000) if acquired else None}
+        with (root / "leases.jsonl").open("a", encoding="utf-8") as log:
+            log.write(json.dumps(entry) + "\n")
 
 
 def run_probes(root: Path, kb: Path, runtime: Path, version: dict, kind: str, params: dict) -> dict:
@@ -170,13 +191,16 @@ def run_probes(root: Path, kb: Path, runtime: Path, version: dict, kind: str, pa
     # case index. Filtering or reordering diagnostic trials must not change it.
     indices = {key: i for i, key in enumerate(card["order"])}
     # A comparison owns a single device for all of its sequential subprocesses.
-    with _lease("fast", kind, params.get("required_device")) as device:
+    with _timed_lease(root, "fast", kind, params.get("required_device"),
+                      notify=params.get("lease_events", False)) as device:
         for trial in trials:
             keys = trial["uuids"]
             trial_kind = (
                 "input_baseline" if kind == "independent" and not trial.get("independent") else kind
             )
-            directory = root / "probes" / f"{trial_kind}-{uuid4().hex}"
+            # Fast probes may time out before the bridge returns a directory.
+            attempt = UUID(params["attempt"]) if kind == "fast" and "attempt" in params else uuid4()
+            directory = root / "probes" / f"{trial_kind}-{attempt.hex}"
             _stage(frozen, directory)
             shutil.copyfile(built / "kernel.so", directory / "kernel.so")
             if (built / "build_id.txt").is_file():
@@ -229,11 +253,14 @@ def full_eval(root: Path, task: Path, kb: Path, version: dict, kind: str, params
         shutil.copyfile(version_dir(root, version) / "solution.json", task_copy / "solution.json")
     env_file = task_copy / "suite.env"
     env_file.write_text(runtime.read_text() + "\nASCEND_LAUNCH_BLOCKING=0\n", encoding="utf-8")
-    with _lease("full", kind):
+    with _timed_lease(root, "full", kind, notify=params.get("lease_events", False)) as device:
         result = evaluate_and_summarize_operator(
             task_copy, task_copy / "solution.json", kb, root, iteration=kind + "-" + version["id"],
-            timeout=params["timeout"], runtime_env_file=env_file,
+            timeout=params["timeout"], runtime_env_file=env_file, leased_device=device,
         )
+        # kernel_eval sees a fixed ID, so preserve its automatic cooldown here.
+        if is_auto_device(_device()) and result.get("evaluation_scope") == "environment":
+            mark_card_cooldown(device, seconds=120, reason="kernel_eval_env_fault")
     folder = Path(result["evaluation_dir"])
     if result.get("evaluated_solution_sha256") != version["candidate_sha256"]:
         raise ValueError("evaluation inputs no longer match the frozen version")

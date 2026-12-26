@@ -13,9 +13,9 @@ const page = { offset: Type.Optional(Type.Integer({ minimum: 0 })), limit: Type.
 const tools = {
   read: ['Read a public task file, solution_spec.json or current sources/... (character offset).', { path: string, ...page }],
   write: ['Create or replace solution_spec.json or sources/... during authorized development.', { path: string, content: Type.String() }],
-  edit: ['Replace exactly one occurrence in a current source file.', { path: string, oldText: string, newText: Type.String() }],
+  edit: ['Replace one exact match. Supply path, oldText and newText. Use write with content for a whole file.', { path: string, oldText: string, newText: Type.String() }],
   lookup: ['Find CANN details missing from the brief. symbol: exact SDK name and overloads; search: technical card keywords and API names; error: device error code; example: generic API usage only. Returns an evidence id. Repeated queries return the same id.', { mode: Type.Union(['example', 'symbol', 'search', 'error'].map(s => Type.Literal(s))), query: string }],
-  evidence: ['Read a supplied evidence ID. Optional file selects a named artifact or sources/... within a snapshot.', { id: string, file: Type.Optional(string), ...page }],
+  evidence: ['Read a supplied ID. Omit file for the record itself. For research, file can be a supplied card source_path and returns only reviewed excerpts. Other selectors are an exact artifact key or sources/... within a snapshot.', { id: string, file: Type.Optional(string), ...page }],
   replay: ['Replay a single current counterexample in a fresh process. This alone cannot lift a pause.', { uuid: string, sync: Type.Union([Type.Literal('async'), Type.Literal('blocking')]) }],
   oracle_probe: ['Run the frozen build once on the listed UUIDs in order, with separate reference inputs. Shorten a failing sequence or mark floating inputs of a single case. Each marker selects an input by name or zero-based index string and fills it with value, plus the coordinate along axis if supplied. Diagnostic only; use compare_runs for a release check.', {
     uuids: Type.Array(string, { minItems: 1, uniqueItems: true }), prediction: string, falsifier: string,
@@ -121,7 +121,11 @@ export async function declaredSourcesReady(root: string) {
 }
 export async function workspaceTool(root: string, name: string, args: Data, authorize: () => void) {
   const path = String(args.path)
-  if (!sourcePath(path) && !(name === 'read' && publicFiles.includes(path))) throw new Error('Path outside authorized scope')
+  if (!sourcePath(path) && !(name === 'read' && publicFiles.includes(path))) {
+    throw new Error(name === 'read'
+      ? 'Path outside authorized scope. Read workspace sources or public task files only. Use lookup for SDK interfaces.'
+      : 'Path outside authorized scope. Only sources/... and solution_spec.json are editable. Submit with a final JSON reply, never a file.')
+  }
   if (name === 'read') return { text: pageText(await readFileIn(root, path), args) }
   const before = await readFileIn(root, path).catch(error => {
     if (name === 'write' && error.code === 'ENOENT') return undefined

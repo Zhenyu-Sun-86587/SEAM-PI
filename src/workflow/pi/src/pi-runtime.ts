@@ -102,7 +102,18 @@ export class PiRuntime implements Runtime {
       const request = control?.begin(execution) ?? execution
       let rebuild = false
       for (;;) {
-        const result = await this.turn(request, role, rebuild)
+        let result: Result
+        try {
+          result = await this.turn(request, role, rebuild)
+        } catch (error) {
+          // The Controlled wall timer can fire before the outer phase timer.
+          // Preserve its identity before executePhase reduces errors to text.
+          if (control && !execution.signal.aborted && request.signal.aborted &&
+              error === request.signal.reason && request.signal.reason?.name === 'TimeoutError') {
+            return { status: 'failure', output: { failure_kind: 'phase_timeout', error: 'Controlled model wall time exhausted' } }
+          }
+          throw error
+        }
         if (!control || control.correcting || result.status !== 'failure' || result.output.failure_kind !== 'context_window_exceeded') return result
         // Rebuild again after another tool filled the new session. If the
         // compact handoff itself does not fit, retrying it cannot help.

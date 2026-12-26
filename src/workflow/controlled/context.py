@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import ast
+import configparser
 import json
 import math
 import operator
 import os
+import platform
 import re
 import subprocess
 import sys
@@ -19,7 +21,7 @@ from scripts import query_kb
 from workflow.operator_benchmark import detect_operator_runtime
 
 from .artifacts import PUBLIC, read, save
-from .knowledge import collect_knowledge, pin_index
+from .knowledge import collect_knowledge, pin_index, pin_type_checks
 
 _FAMILIES = {
     "bmm": "Matmul", "matmul": "Matmul", "mm": "Matmul", "addmm": "Matmul",
@@ -261,6 +263,22 @@ def reference_sample(root: Path) -> dict:
     return {"status": "unavailable"}
 
 
+def _platform_spec(toolkit: str | None, soc: str) -> dict:
+    """Keep SDK capacities distinct from torch_npu's live device properties."""
+    if not toolkit or not re.fullmatch(r"[\w-]+", soc):
+        return {}
+    relative = Path(f"{platform.machine()}-linux/data/platform_config/{soc}.ini")
+    config = configparser.ConfigParser(interpolation=None)
+    try:
+        config.read(Path(toolkit) / relative, encoding="utf-8")
+        if config.get("version", "SoC_version", fallback=None) != soc:
+            return {}
+        ub_size = config.getint("AICoreSpec", "ub_size")
+    except (configparser.Error, ValueError):
+        return {}
+    return {"source": str(relative), "ub_size": ub_size}
+
+
 def prepare(request: dict) -> dict:
     execution = request["execution"]
     task, root = Path(execution["workspace"]), Path(request["output_dir"]) / "controlled"
@@ -278,6 +296,8 @@ def prepare(request: dict) -> dict:
 
     def research():
         index = pin_index(db)
+        if checks := os.getenv("SEAM_CONTROLLED_SDK_CHECKS"):
+            pin_type_checks(index, context["TARGET_SOC"], Path(checks))
         save(root / "index.json", index)
         return collect_knowledge(card, index)
 
@@ -314,6 +334,10 @@ def prepare(request: dict) -> dict:
 
     for compiler in ("bisheng", "cmake"):
         target[compiler] = probe([compiler, "--version"]).partition("\n")[0] or None
+    if target["device_names"] and target["device_names"][0] == target["target_soc"]:
+        spec = _platform_spec(report["index"]["toolkit"], target["target_soc"])
+        if spec:
+            target["cann_platform_spec"] = spec
     # These optional fields vary across torch_npu and KernelBench versions.
     # Never substitute a handbook value for a hardware measurement.
     facts = probe([report["python_executable"], "-c", """
@@ -322,7 +346,7 @@ from contextlib import suppress
 facts = {}
 with suppress(ImportError, AttributeError, RuntimeError):
     props = torch.npu.get_device_properties(0)
-    fields = ('cube_core_num', 'vector_core_num', 'ai_core_num', 'ub_size', 'total_memory')
+    fields = ('cube_core_num', 'vector_core_num', 'ai_core_num', 'ub_size', 'L2_cache_size', 'total_memory')
     facts['device_0'] = {k: getattr(props, k) for k in fields if hasattr(props, k)}
 with suppress(ImportError):
     from npu_kernelbench.data.workload import DTYPE_TOLERANCE_STANDARDS

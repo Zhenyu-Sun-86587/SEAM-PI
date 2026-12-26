@@ -141,6 +141,23 @@ async function listen(t: TestContext, server: ReturnType<typeof createServer>) {
   return 'http://127.0.0.1:' + address.port + '/v1'
 }
 
+test('tokenizer sees assistant reasoning under the vLLM chat alias without mutating replay', async t => {
+  const messages = [{ role: 'assistant', reasoning_content: 'previous' },
+    { role: 'assistant', reasoning: 'current', reasoning_content: 'other' }, { role: 'user', content: 'go' }]
+  let history: Data[] = []
+  const url = await listen(t, createServer(async (req, res) => {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    history = JSON.parse(body).messages
+    res.end(JSON.stringify({ count: 7 }))
+  }))
+  const request = controlledPayload({ messages }, 128)
+  await providerCounter(url, () => 'fixture', 'tokenize')(request)
+  assert.deepEqual(history, request.messages)
+  assert.deepEqual(history.map(m => m.reasoning), ['previous', 'current', undefined])
+  assert.equal(messages[0]!.reasoning, undefined)
+})
+
 test('switching to render keeps the previously measured model window', async t => {
   const routes: string[] = []
   const url = await listen(t, createServer((req, res) => {
@@ -234,3 +251,26 @@ for (const { scenario, ok, thinkingTokens, window = 512, maxTokens = 128, reques
     assert.equal(outcome.thinking_token_budget_requested, chat.thinking_token_budget)
   })
 }
+
+test('a queue cannot borrow verification reserve or debit a build it never started', async () => {
+  const budget = new TaskBudget({ builds: 3, deviceSeconds: 2, fullSeconds: 1, wallSeconds: 20 })
+  const signal = new AbortController().signal
+  await assert.rejects(budget.measure('full', 1, false, signal, async (_, active, lease) => {
+    lease(true)
+    await new Promise(resolve => setTimeout(resolve, 1250))
+    active.throwIfAborted()
+  }), /NPU lease wait/)
+  assert.equal(budget.remaining().builds, 3)
+})
+
+test('the execution deadline still applies after a delayed lease acquisition', async () => {
+  const budget = new TaskBudget({ builds: 3, deviceSeconds: 40, probeSeconds: 1, fullSeconds: 1, wallSeconds: 20 })
+  await assert.rejects(budget.measure('probe', 1, false, new AbortController().signal, async (_, active, lease) => {
+    lease(true)
+    await new Promise(resolve => setTimeout(resolve, 1100))
+    assert.ok(!active.aborted)
+    lease(false)
+    await new Promise(resolve => setTimeout(resolve, 1250))
+    active.throwIfAborted()
+  }), /probe time allocation exhausted/)
+})

@@ -31,8 +31,14 @@ export function environmentModel(controlled = false): PiModel {
     if (!value) throw new Error(`Missing API key in ${key}`)
     return value
   }
+  const setting = controlled ? process.env.SEAM_CONTROLLED_TEMPERATURE?.trim() : undefined
+  const temperature = setting ? Number(setting) : undefined
+  if (temperature !== undefined && !(temperature >= 0 && temperature <= 2)) {
+    throw new Error('SEAM_CONTROLLED_TEMPERATURE must be between 0 and 2')
+  }
   return {
-    model, getApiKey, streamFn: (_, context, options) => streamSimple(model, context, options),
+    model, getApiKey, streamFn: (_, context, options) => streamSimple(model, context,
+      temperature === undefined ? options : { ...options, temperature }),
     ...(controlled ? { countPayload: providerCounter(baseUrl, getApiKey), effortField: effortField() } : {}),
   }
 }
@@ -76,6 +82,13 @@ export interface ControlledAgent {
 }
 
 /** Pi owns the transcript and compaction. The task supplies the only tools, model and credentials. */
+// Pi includes the entire rejected call in an argument validation error.
+// The call is already present in the transcript. Keep field diagnostics and
+// the original persisted conversation, without sending a second source copy.
+function validationSummary(text: string) {
+  return text.startsWith('Validation failed for tool "') ? text.split('\n\nReceived arguments:\n', 1)[0]! : text
+}
+
 export async function createControlledSession(spec: PiModel, sessionManager: SessionManager,
                                               allow: readonly string[], control: ControlledAgent): Promise<AgentSession> {
   const model = { ...spec.model, contextWindow: Math.min(spec.model.contextWindow, control.limits.window),
@@ -91,7 +104,12 @@ export async function createControlledSession(spec: PiModel, sessionManager: Ses
   let session: AgentSession
   let hint: string | undefined
   const agent = new Agent({
-    initialState: { model, thinkingLevel: 'xhigh' }, convertToLlm,
+    initialState: { model, thinkingLevel: 'xhigh' },
+    convertToLlm: messages => convertToLlm(messages).map(message => {
+      if (message.role !== 'toolResult' || !message.isError) return message
+      return { ...message, content: message.content.map(part =>
+        part.type === 'text' ? { ...part, text: validationSummary(part.text) } : part) }
+    }),
     sessionId: sessionManager.getSessionId(), toolExecution: 'sequential', getApiKey: spec.getApiKey,
     finishTurn: async ({ toolResults }) => {
       if (!toolResults.length) return
@@ -117,7 +135,7 @@ export async function createControlledSession(spec: PiModel, sessionManager: Ses
   agent.subscribe(async event => {
     // Pi rejects unavailable tools and malformed calls before execute() can log them.
     if (event.type === 'tool_execution_end' && event.isError && event.durationMs === undefined) {
-      await control.onDenied(event.toolName, contentText(event.result.content, ''))
+      await control.onDenied(event.toolName, validationSummary(contentText(event.result.content, '')))
     }
     if (event.type !== 'message_end' || event.message.role !== 'assistant') return
     const left = await control.onUsage(event.message)

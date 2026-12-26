@@ -22,9 +22,9 @@ export const supportedValidators = new Set([
 
 export class DomainBridge {
   constructor(private readonly options: { repository: string; python: string; outputDir: string; maxPromptBytes: number; agentSkills?: Record<string, Data> }) {}
-  private async call(action: string, execution: Execution, extra: Data = {}): Promise<Data> {
+  private async call(action: string, execution: Execution, extra: Data = {}, onLease?: (waiting: boolean) => void): Promise<Data> {
     const output = await runProcess(this.options.python, [resolve(this.options.repository, 'src/workflow/bridge.py')], {
-      cwd: execution.workspace, signal: execution.signal,
+      cwd: execution.workspace, signal: execution.signal, onLease,
       maxBytes: 128 * 1024 * 1024,
       input: { action, execution: { ...execution, signal: undefined }, output_dir: this.options.outputDir, max_prompt_bytes: this.options.maxPromptBytes, ...extra },
     })
@@ -36,8 +36,9 @@ export class DomainBridge {
     if (controlledOperations.has(String(operation))) throw new Error('Controlled operations require a task controller')
     return await this.call('builtin', execution) as unknown as Result
   }
-  controlled(execution: Execution, operation: string, input: Data): Promise<Data> {
-    return this.call('controlled', { ...execution, input }, { operation })
+  controlled(execution: Execution, operation: string, input: Data, onLease?: (waiting: boolean) => void): Promise<Data> {
+    const params = onLease ? { ...input, lease_events: true } : input
+    return this.call('controlled', { ...execution, input: params }, { operation }, onLease)
   }
   async render(execution: Execution): Promise<string> {
     const response = await this.call('render', execution, { agent_skills: this.options.agentSkills?.[execution.phase.agent ?? ''] ?? {} })

@@ -70,6 +70,9 @@ export class ControlledTask {
   private ids: string[] = []
   private readonly evidence = new Map<string, unknown>()
   private readonly lookups = new Map<string, string>()
+  // New repair steps reset idle turns. Only a new Pi session resets which
+  // immutable cards and declarations have already reached this role.
+  private readonly suppliedKnowledge = new Map<string, Set<string>>()
   private readonly versions = new Map<string, Version>()
   private readonly comparisons = new Map<string, Comparison>()
   private readonly observations = new Map<string, Observation>()
@@ -90,6 +93,9 @@ export class ControlledTask {
   private primary?: Observation
   private verification?: Observation
   private retriedEvaluation = false
+  private retriedDeveloperLength = false
+  private firstFullTimeout?: string
+  private readonly timedOutImplementations = new Map<string, string[]>()
   private independentCheck?: Observation
   private inputBaseline?: Observation
   private best?: { version: Version; evaluation: string; passed: number; total: number }
@@ -147,12 +153,12 @@ export class ControlledTask {
     this.evidence.set(id, value)
     await writeFile(join(this.root, 'records', id + '.json'), JSON.stringify(value, null, 2), { flag: 'wx', mode: 0o600 })
   }
-  private async call<T>(operation: string, input: Data, signal = this.execution.signal): Promise<T> {
+  private async call<T>(operation: string, input: Data, signal = this.execution.signal, onLease?: (waiting: boolean) => void): Promise<T> {
     if (['pack', 'publish', 'rollback', 'verify'].includes(operation) && this.pause) throw new Error('Official writes paused')
     const { scope } = this.execution
     const state = { phase_1_5_operator_runtime_configure: scope.state.phase_1_5_operator_runtime_configure }
     const execution = { ...this.execution, signal, scope: { ...scope, state } }
-    return await this.bridge.controlled(execution, operation, input) as T
+    return await this.bridge.controlled(execution, operation, input, onLease) as T
   }
   private requireVersion() {
     if (!this.current) throw new Error('No current frozen version')
@@ -166,6 +172,7 @@ export class ControlledTask {
     this.current = this.compiled = this.fast = undefined
     this.revokePass()
     this.retriedEvaluation = false
+    this.firstFullTimeout = undefined
     this.currentCases.clear()
     this.regressionChecks.clear()
     this.consultation = undefined
@@ -202,6 +209,9 @@ export class ControlledTask {
   private get diagnosticBuild() { return !!this.current && this.compiled?.status === 'completed' && !!this.compiled.build_id }
   private unavailable(role: string, name: string) {
     if (this.correcting) return 'Return the corrected evidence IDs without tools.'
+    if (role === 'developer' && name === 'submit' && !this.pause) {
+      return 'Submit by replying with the final JSON object {"action":"submit","summary":"...","branches":[]}. Do not call a tool.'
+    }
     if (['write', 'edit'].includes(name) && this.pause) return 'Official edits paused. Resolve the conflicting observations first.'
     if (['replay', 'oracle_probe', 'compare_runs'].includes(name)) {
       if (!this.diagnosticBuild) return 'No diagnostic build. Inspect source or compiler evidence instead.'
@@ -222,16 +232,20 @@ export class ControlledTask {
           return
         }
         const ready = this.progress.checkSources && await declaredSourcesReady(this.workspace)
-        const { hint, ...turn } = this.progress.finish(role === 'oracle', !!this.pause, ready)
+        const { oracleTokens, thinkingTokens } = this.budget.limits
+        const commission = role === 'oracle' && oracleTokens !== null && thinkingTokens !== null
+          ? { tokensLeft: this.budget.remaining().oracleTokens, thinkingTokens } : undefined
+        const { hint, ...turn } = this.progress.finish(role === 'oracle', !!this.pause, ready, commission)
         await this.log('tool_turn', this.state(), { role, ...turn })
         this.toolStop = turn.stop
-        if (!this.toolStop) return { tools: this.activeTools(role), hint }
+        const final = turn.signal === 'request_decision' || turn.signal === 'request_finding'
+        if (!this.toolStop) return { tools: final ? [] : this.activeTools(role), hint }
       },
       streamFn: this.budget.stream(role, model),
       onUsage: async (message, compaction) => {
         const before = this.state()
         const request = this.budget.settle(message)
-        if (!compaction) this.progress.generated += Number(request?.spent ?? 0)
+        if (!compaction) this.progress.addGeneration(Number(request?.spent ?? 0))
         await this.log('model_request', before, { role, request, compaction, error: message.errorMessage })
         const left = this.budget.remaining()
         return role === 'oracle' ? left.oracleTokens : left.tokens
@@ -256,6 +270,7 @@ export class ControlledTask {
     const before = this.state()
     const previous = this.sessions[role]
     this.sessions[role] = id
+    if (id !== previous) this.suppliedKnowledge.set(role, new Set())
     this.fresh.add(role)
     if (reason === 'window') this.compactOnRebuild.add(role)
     await this.log('session', before, { role, previous, reason })
@@ -278,7 +293,7 @@ export class ControlledTask {
         source_files: await sourceInventory(this.workspace), diagnostic_build: this.diagnosticBuild,
         // Historical summaries guide the investigation but are not evidence about this build.
         prior_attempts: this.failures.filter(f => f.version !== this.current).slice(-4).map(f => ({
-          version: f.version.id, stage: f.record.kind, failure: f.signature.slice(0, 600),
+          stage: f.record.kind, failure: f.signature.slice(0, 600),
           changes: f.version.changes.slice(0, 1200),
         })),
         available_snapshot: this.current?.id, budget: this.budget.remaining(), task: this.card.name }
@@ -343,7 +358,7 @@ export class ControlledTask {
           return true
         })
         preview[group] = shown
-        this.progress.knowledge(shown, true)
+        this.progress.knowledge(shown, this.suppliedKnowledge.get(role)!, true)
         if (shown.length < items.length) preview[group + '_omitted'] = items.length - shown.length
       }
       brief.knowledge = preview
@@ -357,10 +372,16 @@ export class ControlledTask {
     const value = this.evidence.get(id) as Data
     const file = string(args.file)
     if (!file) return pageText(JSON.stringify(value, null, 2), args)
+    if (id === 'card' || id === 'research') {
+      // A card's source_path identifies reviewed excerpts, never a filesystem capability.
+      const research = this.evidence.get('research') as Data
+      const cards = list((research.knowledge as Data).cards).filter((entry: Data) => entry.source_path === file)
+      if (cards.length) return pageText(JSON.stringify({ cards }, null, 2), args)
+    }
     const version = this.versions.get(id)
     if (version && sourcePath(file)) return pageText(await readFileIn(version.snapshot, file), args)
     const paths = value.artifacts as Record<string, string> | undefined
-    if (!paths || !Object.hasOwn(paths, file)) throw new Error('Unknown evidence file')
+    if (!paths || !Object.hasOwn(paths, file)) throw new Error('Unknown evidence file. Omit file to read the record. Use an exact artifact key or a supplied card source_path.')
     return pageText(await readFileIn(this.root, relative(this.root, paths[file]!)), args)
   }
   private authorize(role: string, name: string, signal: AbortSignal) {
@@ -374,6 +395,7 @@ export class ControlledTask {
     if (reason) throw new Error(reason)
   }
   private async tool(role: string, name: string, args: Data, signal: AbortSignal) {
+    const started = performance.now()
     const before = this.state()
     const argsSummary: Data = { role, name, path: args.path, uuid: args.uuid, id: args.id, file: args.file, offset: args.offset }
     const authorize = () => this.authorize(role, name, signal)
@@ -384,6 +406,7 @@ export class ControlledTask {
         const { text, changed, substantive } = await workspaceTool(this.workspace, name, args, authorize)
         // Even whitespace invalidates a frozen build, but it cannot renew a stalled investigation.
         if (changed) this.invalidate()
+        if (name === 'write' && changed === false && string(args.content)) this.progress.unchangedWrite = true
         if (substantive) {
           this.draft++
           this.progress.edited = true
@@ -404,20 +427,24 @@ export class ControlledTask {
           this.lookups.set(key, id)
           if (role === 'oracle') this.commission!.evidence.push(id)
           argsSummary.id = id
-          argsSummary.new_items = this.progress.knowledge([...list(answer.results), ...list(answer.symbols), ...list(answer.fallback_cards)])
+          argsSummary.new_items = this.progress.knowledge(
+            [...list(answer.results), ...list(answer.symbols), ...list(answer.fallback_cards)],
+            this.suppliedKnowledge.get(role)!,
+          )
           result = { id, ...answer }
         }
       } else if (name === 'compare_runs' || name === 'replay' || name === 'oracle_probe') {
         result = await this.experiment(role, name, args, signal)
       } else throw new Error('Tool unavailable')
       if ((name === 'read' || name === 'evidence') && string(result) && !string(args.id).startsWith('lookup-')) {
-        this.progress.note(name, args.path ?? args.id, args.file, args.offset ?? 0)
+        const key = name === 'evidence' && args.id === 'card' && args.file ? 'research' : args.path ?? args.id
+        this.progress.note(name, key, args.file, args.offset ?? 0)
       }
       argsSummary.returned_bytes = Buffer.byteLength(typeof result === 'string' ? result : JSON.stringify(result))
-      await this.log('tool', before, argsSummary)
+      await this.log('tool', before, { ...argsSummary, duration_ms: Math.round(performance.now() - started) })
       return result
     } catch (error) {
-      await this.log('denied', before, { ...argsSummary, reason: String(error) })
+      await this.log('denied', before, { ...argsSummary, duration_ms: Math.round(performance.now() - started), reason: String(error) })
       throw error
     }
   }
@@ -439,7 +466,7 @@ export class ControlledTask {
   private async probes(kind: string, params: Data, count = 1, oracle = false, signal = this.execution.signal) {
     const version = this.requireVersion()
     const response = await this.budget.measure(kind === 'independent' ? 'independent' : 'probe', count, oracle, signal,
-      (timeout, deadline) => this.call<ProbeResponse>(kind, { ...params, timeout, version }, deadline),
+      (timeout, deadline, lease) => this.call<ProbeResponse>(kind, { ...params, timeout, version }, deadline, lease),
       { investigation: kind === 'compare' || kind === 'replay', verificationProbes: this.verificationProbes(),
         repairProbes: this.repairProbes() })
     for (const record of response.records) {
@@ -574,6 +601,15 @@ export class ControlledTask {
       }
       if (overflow) return this.stop('failed', 'context_window_exceeded', 'Increase the window for the compact handoff: ' + reason)
       if (exhausted) return this.stop('failed', 'budget_exhausted', reason)
+      // Pi already rejects incomplete tool calls. A long plain response
+      // after tools can end the turn without any decision. Continue once in
+      // the same session, with the original permissions and budget.
+      if (truncated && this.route === 'develop' && !this.pause && response.tool_activity === true &&
+          !this.retriedDeveloperLength && left.tokens >= this.budget.limits.generation) {
+        this.retriedDeveloperLength = true
+        this.report.truncated_turn = 'Your last response reached the output limit without a decision. Prior tool results still apply. Use a small edit or write call for source changes. Keep your final JSON decision short.'
+        return this.go('develop', 'retry_truncated_turn')
+      }
       if (truncated) return this.stop('failed', 'generation_truncated', 'The model hit an output limit. Retry with smaller edits or a larger generation allowance.')
       const external = response.failure_kind === 'runtime_turn_failed' || response.failure_kind === 'phase_timeout'
       return this.stop(external ? 'blocked' : 'failed', external ? 'model_unavailable' : 'no_verifiable_solution', reason)
@@ -701,7 +737,19 @@ export class ControlledTask {
     if (this.submission?.input_risk === true || version.input_risk) this.riskyCandidates.add(version.candidate_sha256)
     this.risk = !!this.observedRisk || this.riskyCandidates.has(version.candidate_sha256)
     this.report = { changes: version.changes }
-    this.go('compile', 'candidate_frozen', [version.id])
+    const timeouts = this.timedOutImplementations.get(version.implementation_sha256)
+    if (timeouts) {
+      this.refs = timeouts
+      return this.stop('failed', 'repeated_evaluation_timeout', 'This implementation already exhausted two full attempts. Change the implementation before rerunning.')
+    }
+    // Full Eval compiles its own copy. On the last repair, two builds can
+    // still fund full plus clean verification, but not an extra diagnostic
+    // build. Never omit the diagnostic library for a required regression.
+    const left = this.budget.remaining()
+    const lastRepair = (this.failures.length > 0 || this.timedOutImplementations.size > 0) &&
+      left.builds === 1 + left.reserved.buildsForVerification &&
+      !this.regressions.size && !this.risk
+    this.go(lastRepair ? 'full' : 'compile', 'candidate_frozen', [version.id])
   }
   private async compile() {
     const version = this.requireVersion()
@@ -767,7 +815,27 @@ export class ControlledTask {
     const failures = [...new Set([...this.counterexamples, ...[...this.regressions.values()].map(r => r.uuid)])]
     const passed = [...this.lastCases.values()].filter(row => row.status === 'PASSED').map(row => row.uuid)
     const branches = list(this.submission?.branches)
-    const { records, selection } = await this.probes('fast', { failures, passed, branches })
+    let response: ProbeResponse
+    const attempt = randomUUID().replaceAll('-', '')
+    try {
+      response = await this.probes('fast', { failures, passed, branches, attempt })
+    } catch (error) {
+      if (!(error instanceof AttemptTimeout) || this.execution.signal.aborted) throw error
+      // A partial trace is not a verdict. The same host deadline can expire
+      // before Python gets a chance to write its inconclusive observation.
+      const path = `probes/fast-${attempt}/progress.json`
+      const last = await readFile(join(this.root, path), 'utf8').then(s => JSON.parse(s)).catch(() => undefined)
+      // A last-seen phase is a diagnostic hint only. The helper may have
+      // stopped before entering evaluation, or after returning from it.
+      if (this.ids.includes(last?.uuid) && ['reference', 'evaluation', 'synchronize', 'postcheck', 'recorded'].includes(last.phase)) {
+        this.report.fast_timeout = { uuid: last.uuid, last_phase: last.phase, verdict: null }
+      }
+      const id = await this.saveTimeout('fast', error, { path, progress: this.report.fast_timeout })
+      this.refs = [id]
+      if (this.regressions.size) return this.stop('blocked', 'invalid_fast_evidence', error.message)
+      return this.go('full', 'fast_timeout', this.refs)
+    }
+    const { records, selection } = response
     const result = records[0]
     if (!result || result.status === 'unsupported') {
       if (this.regressions.size) return this.stop('blocked', 'regression_unavailable', 'Restore the diagnostic runner')
@@ -779,12 +847,39 @@ export class ControlledTask {
     this.report.selection = selection
     if (!valid(result)) {
       if (this.regressions.size || result.status === 'library_mismatch') return this.stop('blocked', 'invalid_fast_evidence', 'Rebuild the diagnostic library')
+      if (await this.reproduceFastFault(result)) return
       return this.go('full', 'fast_inconclusive')
     }
     this.observe([result])
     if (this.pause) return
     if (bad(result).length) return this.failure(result)
     this.go('full', 'fast_pass_is_diagnostic')
+  }
+  // A candidate exception can leave the stream unusable for the next reference.
+  // Keep the mixed run invalid. Only a fresh, comparable failing prefix can
+  // justify another edit. A successful replay never grants a pass.
+  private async reproduceFastFault(result: Observation) {
+    if (result.status !== 'completed' || result.exit_code !== 0 || result.kind !== 'fast' ||
+        !covers(result.expected, result) || !result.rows.every((r, i) => r.uuid === result.expected[i])) return false
+    const end = result.rows.findIndex(r => r.phase === 'reference')
+    if (end <= 0) return false
+    const prefix = result.rows.slice(0, end)
+    const fault = prefix.at(-1)!
+    if (fault.phase !== 'candidate' || fault.status !== 'RUNTIME_ERROR' || fault.device === null ||
+        prefix.some(r => r.missing.length || r.sync !== 'async')) return false
+    const { records } = await this.probes('diagnose', {
+      required_device: fault.device, trials: [{ uuids: prefix.map(r => r.uuid), sync: 'async' }],
+    })
+    this.refs = [...this.refs, ...records.map(r => r.id)]
+    const replay = records[0]
+    if (!replay || !valid(replay) || replay.rows.length !== prefix.length ||
+        !replay.rows.every((r, i) => comparable(r, prefix[i]!) && r.sync === prefix[i]!.sync &&
+          r.status === prefix[i]!.status && r.phase === prefix[i]!.phase)) return false
+    this.updateCases(replay)
+    this.report.inconclusive_fast = result.id
+    this.observe([replay])
+    if (!this.pause) await this.failure(replay)
+    return true
   }
   private failure(result: Observation) {
     const failed = bad(result)
@@ -831,6 +926,12 @@ export class ControlledTask {
           bad(record).length >= bad(previous.record).length && bad(previous.record).length >= bad(earlier.record).length)
     this.report.progress = { signature, repeated, cycle, drifting, changed, advanced, stable_fixes: stable, eliminated, newDetails, progress }
     this.failures.push({ signature, version, record, details, algorithm: this.algorithm, madeProgress: progress || newDetails })
+    // Every repair needs a fresh compile. Keep the failed observation, but
+    // never start a new model turn if even that compile cannot be funded.
+    const left = this.budget.remaining()
+    if (left.builds <= left.reserved.buildsForVerification) {
+      return this.stop('failed', 'budget_exhausted', 'No repair build available beyond the verification reserve')
+    }
     if (changed && (repeated || cycle || drifting) && !progress && !newDetails) {
       const key = drifting ? `drift:${this.algorithm}:${record.mode}` :
         cycle ? 'cycle:' + [previous.signature, signature].sort().join('|') : 'repeat:' + signature
@@ -936,6 +1037,13 @@ export class ControlledTask {
     this.retriedEvaluation = true
     this.go('full', 'retry_clean_full_pair')
   }
+  private async saveTimeout(action: string, error: AttemptTimeout, probe?: Data) {
+    const version = this.requireVersion()
+    const id = 'timeout-' + randomUUID()
+    await this.save(id, { id, action, version_id: version.id, candidate_sha256: version.candidate_sha256,
+      reason: error.message, run_id: this.runId, probe })
+    return id
+  }
   private async full(verify: boolean) {
     const version = this.requireVersion()
     if (this.regressions.size && (!this.fast || !belongsTo(version, this.fast) || !valid(this.fast) || bad(this.fast).length ||
@@ -948,17 +1056,32 @@ export class ControlledTask {
     if (verify && !prior) throw new Error('No current full pass to verify')
     let result: Observation
     try {
-      result = await this.budget.measure(action, 1, false, this.execution.signal, (timeout, signal) =>
-        this.call<Observation>(action, { version, timeout }, signal), { verificationProbes: this.verificationProbes() })
+      result = await this.budget.measure(action, 1, false, this.execution.signal, (timeout, signal, lease) =>
+        this.call<Observation>(action, { version, timeout }, signal, lease), { verificationProbes: this.verificationProbes() })
     } catch (error) {
       this.revokePass()
       if (!(error instanceof AttemptTimeout) || this.execution.signal.aborted) throw error
       // The host may expire before the evaluator has written feedback.json.
-      const id = 'timeout-' + randomUUID()
-      await this.save(id, { id, action, version_id: version.id, candidate_sha256: version.candidate_sha256,
-        reason: error.message, run_id: this.runId })
+      const id = await this.saveTimeout(action, error)
       this.refs = prior ? [prior.id, id] : [id]
+      // A second full deadline can expire while the task still has enough
+      // budget for repair. Neither deadline says which component stalled.
+      // Never use a verify timeout, a queue abort, or a partial row as proof.
+      if (!verify && this.firstFullTimeout) {
+        this.refs = [this.firstFullTimeout, id]
+        this.timedOutImplementations.set(version.implementation_sha256, this.refs)
+        const left = this.budget.remaining()
+        const minimumBuilds = this.regressions.size || this.risk ? 3 : 2
+        if (left.builds < minimumBuilds || left.tokens <= 0 ||
+            Math.min(left.deviceSeconds, left.wallSeconds) < 2 * this.budget.limits.fullSeconds) {
+          return this.stop('failed', 'budget_exhausted', 'Insufficient budget for a new implementation and two full evaluations')
+        }
+        this.report.full_timeouts = { evidence: this.refs, limit_seconds: this.budget.limits.fullSeconds,
+          verdict: null, message: 'Two fresh full attempts timed out. Cause unknown. Review the current implementation for possible stalls. A new attempt requires a substantive change.' }
+        return this.go('develop', 'repeated_full_timeout')
+      }
       if (this.retriedEvaluation) throw error
+      if (!verify) this.firstFullTimeout = id
       return this.restartEvaluation()
     }
     await this.record(result)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import platform
 import sqlite3
 import sys
 from contextlib import nullcontext
@@ -13,7 +14,7 @@ import torch
 
 from eval.task_config import ensure_task_config
 from workflow.controlled import artifacts, bridge, device
-from workflow.controlled.context import changed_branches, select_cases, task_card
+from workflow.controlled.context import _platform_spec, changed_branches, select_cases, task_card
 from workflow.controlled.device import (
     UnsupportedDiagnostic, _baseline, _clone, _input_fingerprint, _observed_device, _shares,
     _stage_library, build, error_details, probe,
@@ -70,7 +71,8 @@ def index(tmp_path: Path) -> dict:
             CREATE TABLE docs(id INTEGER PRIMARY KEY, title, body);
             INSERT INTO docs VALUES(1,'Matmul SetHF32 507014','PRIVATE_SOLUTION');
         """)
-    return pin_index(db)
+    # Keep this tiny index independent of any compiler installed on the test host.
+    return {**pin_index(db), "toolkit": None, "target_version": None}
 
 
 def test_uuid_card_prefers_reference_semantics_and_preserves_overloads_and_provenance(task, index):
@@ -125,6 +127,121 @@ def test_target_sdk_replaces_stale_overload_without_exposing_header_body(tmp_pat
     assert first["origin"] == "target_header" and first["cann_version"] == "9.0.RC1"
     assert "SetHF32(float f)" in first["signature"]
     assert "SetHF32(bool)" not in json.dumps(result) and "PRIVATE_SOLUTION" not in json.dumps(result)
+
+
+def test_arch_specific_sdk_and_pipe_annotated_declarations(tmp_path, index, monkeypatch):
+    arch = tmp_path / f"{platform.machine()}-linux"
+    header = arch / "ascendc/include/basic_api/interface/other.h"
+    header.parent.mkdir(parents=True)
+    header.write_text("__aicore__ inline __inout_pipe__(MTE2) void SetHF32(\n"
+                      "    float value) { PRIVATE_SOLUTION(); }\n")
+    (arch / "ascend_toolkit_install.info").write_text("version=9.3.0.P253\n")
+    monkeypatch.setenv("ASCEND_TOOLKIT_HOME", str(tmp_path))
+    result = lookup(pin_index(Path(index["path"])), "symbol", "SetHF32")
+    assert result["target_version"] == "9.3.0.P253"
+    first = result["results"][0]
+    assert first["origin"] == "target_header"
+    assert "__inout_pipe__(MTE2)" in first["signature"] and "float value" in first["signature"]
+    assert "PRIVATE_SOLUTION" not in json.dumps(result)
+
+
+def test_platform_spec_requires_matching_soc_and_declared_capacity(tmp_path):
+    file = tmp_path / f"{platform.machine()}-linux/data/platform_config/Device.ini"
+    file.parent.mkdir(parents=True)
+    assert not _platform_spec(str(tmp_path), "Device")
+    file.write_text("[version]\nSoC_version=Other\n[AICoreSpec]\nub_size=32\n")
+    assert not _platform_spec(str(tmp_path), "Device")
+    file.write_text("[version]\nSoC_version=Device\n[AICoreSpec]\nub_size=32\n")
+    spec = _platform_spec(str(tmp_path), "Device")
+    assert spec == {"source": str(file.relative_to(tmp_path)), "ub_size": 32}
+
+
+def test_symbol_lookup_reuses_only_public_device_class_members(tmp_path, index):
+    with sqlite3.connect(index["path"]) as db:
+        db.execute("""INSERT INTO symbols VALUES(
+            6,'TPipe','tpipe','class','basic_api/interface/pipe.h','/private',7,'8.3.RC1',
+            'class TPipe { public: void InitBuffer(int); private: void PRIVATE_SOLUTION(); };')""")
+    index["toolkit"] = None
+    result = lookup(index, "symbol", "AscendC::TPipe::InitBuffer")
+    assert [s["name"] for s in result["results"]] == ["TPipe"]
+    assert "InitBuffer(int)" in result["results"][0]["signature"]
+    assert "PRIVATE_SOLUTION" not in json.dumps(result)
+    assert not lookup(index, "symbol", "PRIVATE_SOLUTION")["results"]
+
+
+def test_compiler_scalar_aliases_and_unknown_type_diagnostic(tmp_path, index):
+    with sqlite3.connect(index["path"]) as db:
+        db.execute("""INSERT INTO symbols VALUES(
+            6,'half','half','alias','highlevel_api/lib/matrix/tiling.h','/private',3,'8.3.RC1',
+            'using half = double;')""")
+    index.update(toolkit=str(tmp_path), target_version="9.3.0.P253")
+    include = tmp_path / "tools/ccec_compiler/lib/clang/15.0.5/include"
+    include.mkdir(parents=True)
+    (include / "__clang_cce_runtime_wrapper.h").write_text("typedef __cce_half half;\n")
+    (include / "__clang_cce_types.h").write_text(
+        "// typedef SECRET bfloat16_t;\ntypedef __bf16 bfloat16_t;\ninline void PRIVATE_SOLUTION() {}\n")
+    aliases = lookup(index, "search", "half bfloat16_t")["symbols"]
+    assert [s["signature"] for s in aliases] == ["typedef __cce_half half;", "typedef __bf16 bfloat16_t;"]
+    assert all(s["scope"] == "CCE device" and s["origin"] == "target_header" for s in aliases)
+    spec = tmp_path / "solution.json"
+    artifacts.save(spec, {"sources": [{"path": "test.cpp", "content": "Launch<__half>();"}]})
+    result = compile_error("test.cpp:1:8: error: unknown type name '__half'; did you mean 'half'?", spec, index)
+    assert result["symbol"] == "__half" and result["suggestion_lookup"]["results"] == aliases[:1]
+
+
+def test_position_types_keep_their_namespace_and_exclude_neighboring_definitions(tmp_path, index):
+    import platform
+    with sqlite3.connect(index["path"]) as db:
+        db.execute("""INSERT INTO symbols VALUES(
+            6,'TPosition','tposition','enum','highlevel_api/lib/matrix/matmul/matmul_tiling_base.h',
+            '/private',3,'8.3.RC1','enum class TPosition : int32_t { OTHER };')""")
+    index.update(toolkit=str(tmp_path), target_version="8.3.0.1.200")
+    assert not lookup(index, "symbol", "AscendC::TPosition")["results"]
+    base = tmp_path / f"{platform.machine()}-linux/ascendc/include/basic_api/impl"
+    base.mkdir(parents=True)
+    (base / "common_types.h").write_text(
+        "namespace AscendC {\nenum class TPosition : uint8_t { FIRST, SECOND };\nvoid PRIVATE_SOLUTION();\n}\n")
+    (base / "kernel_event.h").write_text(
+        "namespace AscendC {\nusing QuePosition = TPosition;\nusing PRIVATE_SOLUTION = int;\n}\n")
+    device = lookup(index, "symbol", "AscendC::TPosition")["results"]
+    assert len(device) == 1 and "uint8_t" in device[0]["signature"] and device[0]["line_no"] == 2
+    assert device == lookup(index, "symbol", "TPosition")["results"]
+    assert "int32_t" in lookup(index, "symbol", "matmul_tiling::TPosition")["results"][0]["signature"]
+    alias = lookup(index, "symbol", "QuePosition")["results"]
+    assert alias[0]["signature"] == "using QuePosition = TPosition;"
+    assert "PRIVATE_SOLUTION" not in json.dumps([device, alias])
+    assert not lookup(index, "symbol", "PRIVATE_SOLUTION")["results"]
+
+
+def test_mismatched_constructor_looks_up_template_type_instead_of_instance(tmp_path, index):
+    spec = tmp_path / "solution.json"
+    artifacts.save(spec, {"sources": [{"path": "test.cpp", "content": "InlineApi<int> instance(42);"}]})
+    target = compile_error(
+        "test.cpp:1:16: error: no matching constructor for initialization of 'SDK::InlineApi<int>'",
+        spec, index,
+    )
+    assert target["symbol"] == "SDK::InlineApi"
+    assert [d["name"] for d in target["lookup"]["results"]] == ["InlineApi"]
+    assert "PRIVATE_SOLUTION" not in json.dumps(target)
+
+
+def test_compiler_identifies_conversion_target_and_unknown_enum_owner(tmp_path, index):
+    with sqlite3.connect(index["path"]) as db:
+        db.execute("""INSERT INTO symbols VALUES(
+            6,'Space','space','enum','basic_api/interface/space.h','/private',3,'8.3.RC1',
+            'enum class Space { FIRST, SECOND };')""")
+    spec = tmp_path / "solution.json"
+    artifacts.save(spec, {"sources": [{"path": "test.cpp", "content": "Buffer<OTHER> data;"}]})
+    target = compile_error(
+        "test.cpp:1:8: error: value of type 'memory_t' is not implicitly convertible to 'SDK::Space'",
+        spec, index,
+    )
+    assert target["symbol"] == "SDK::Space"
+    assert [row["name"] for row in target["lookup"]["results"]] == ["Space"]
+    member = compile_error("test.cpp:1:8: error: no member named 'OTHER' in 'SDK::Space'", spec, index)
+    assert member["symbol"] == "OTHER" and not member["lookup"]["results"]
+    assert member["owner_lookup"]["results"] == target["lookup"]["results"]
+    assert "PRIVATE_SOLUTION" not in json.dumps(member)
 
 
 def test_missing_index_falls_back_to_cards(tmp_path: Path):
@@ -214,6 +331,46 @@ def test_task_card_rejects_invalid_uuids(task, bad):
         task_card(root, definition, "")
 
 
+@pytest.mark.parametrize("diagnostic", [
+    "no template named 'InlineApi'",
+    "use of class template 'InlineApi' requires template arguments",
+])
+def test_template_diagnostic_looks_up_the_compiler_named_type(tmp_path, index, diagnostic):
+    spec = tmp_path / "solution.json"
+    artifacts.save(spec, {"sources": []})
+    message = compile_error(f"test.cpp:1:1: error: {diagnostic}\nInlineApi x = another_call();", spec, index)
+    assert message["symbol"] == "InlineApi"
+    declaration, = message["lookup"]["results"]
+    assert declaration["name"] == "InlineApi"
+    assert "PRIVATE_SOLUTION" not in json.dumps(message)
+
+
+def test_missing_header_lists_only_public_names_under_actual_compiler_flags(tmp_path, index):
+    spec = tmp_path / "solution.json"
+    artifacts.save(spec, {"sources": []})
+    root = tmp_path / "tools/tikcpp/tikcfw"
+    for rel in ("lib/api", "lib/examples", "lib/impl", "op_kernel", "kernel_tiling"):
+        path = root / rel / "types.h"
+        path.parent.mkdir(parents=True)
+        path.write_text("PRIVATE_SOLUTION")
+    (root / "lib/types.h").symlink_to(root / "op_kernel/types.h")
+    (root / "lib/api/nested").mkdir()
+    (root / "lib/api/nested/types.h").symlink_to(root / "lib/api/types.h")
+    index = {**index, "toolkit": str(tmp_path)}
+
+    def diagnose(flags, name="wrong/types.h"):
+        return compile_error(f"bisheng {flags}\na.cpp:2:1: fatal error: '{name}' file not found", spec, index)
+    message = diagnose(f"-I{root}")
+    assert message["sdk_include_candidates"] == [
+        {"include": "kernel_tiling/types.h", "include_root": "tools/tikcpp/tikcfw"},
+        {"include": "lib/api/types.h", "include_root": "tools/tikcpp/tikcfw"},
+    ]
+    assert "PRIVATE_SOLUTION" not in json.dumps(message)
+    assert diagnose(f"-I{root}/impl")["sdk_include_candidates"] == []
+    assert diagnose(f"-I{root}", "../types.h")["sdk_include_candidates"] == []
+    assert diagnose(f"-I{root}", "*.h")["sdk_include_candidates"] == []
+
+
 def test_compiler_notes_preserve_overloads_but_line_drift_is_not_progress(tmp_path: Path, index):
     spec = tmp_path / "solution.json"
     artifacts.save(spec, {"sources": [{"path": "test.cpp", "content": "tile.SetHF32(5, 4);"}]})
@@ -222,11 +379,15 @@ def test_compiler_notes_preserve_overloads_but_line_drift_is_not_progress(tmp_pa
                f"test.cpp:{line}:2: error: no matching function for call to 'SetHF32'\n"
                "tile.SetHF32(5, 4);\n"
                "candidate.h:223:2: note: argument has type int\n"
-               "another.cpp:1: error: second")
+               "another.cpp:1: error: second\n"
+               "another.cpp:2: note: unrelated parameter")
         return compile_error(log, spec, index)
     error = build(1)
     assert error["signature"] == build(200)["signature"]
     assert "second" not in error["first_error"]
+    assert error["additional_errors"] == ["another.cpp:1: second"]
+    assert "second" not in error["signature"]
+    assert all("unrelated parameter" not in s for s in [error["signature"], *error["arguments"]])
     assert "tile.SetHF32" in error["call_site"]
     assert len(error["lookup"]["results"]) == 2
     assert "PRIVATE_SOLUTION" not in json.dumps(error)
@@ -242,7 +403,8 @@ def test_independent_tensor_snapshot_catches_inplace_alias_and_reports_both_valu
     x[1, 1] = -99
     assert _input_fingerprint([x]) != _input_fingerprint(original)
     assert error_details([x], original) == [
-        {"coordinate": [1, 1], "output": 0, "actual": -99.0, "reference": 4.0, "nonfinite": 0}
+        {"coordinate": [1, 1], "output": 0, "actual": -99.0, "reference": 4.0, "nonfinite": 0,
+         "numel": 4, "exact_unequal_by_flat_chunk": [0, 0, 0, 1]}
     ]
     # Large tensor sampling detects head, middle and tail mutations without full copy.
     big = torch.arange(1024, dtype=torch.float32).reshape(32, 32)
@@ -497,6 +659,22 @@ def test_oracle_trials_mark_both_copies_and_leave_replay_untouched(task, tmp_pat
         assert normal["input_fingerprint"] == _input_fingerprint([value])
 
 
+@pytest.mark.parametrize("phase", ["reference", "evaluation"])
+def test_fast_probe_preserves_phase_without_a_verdict_on_interruption(monkeypatch, tmp_path, phase):
+    folder = tmp_path / "fast-attempt"
+    folder.mkdir()
+
+    def reference(x):
+        if phase == "reference":
+            raise SystemExit(143)
+        return x.clone()
+
+    with pytest.raises(SystemExit, match="143"):
+        _cpu_probes(monkeypatch, folder, torch.ones(2), reference, "def run(x): raise SystemExit(143)")
+    assert json.loads((folder / "progress.json").read_text()) == {"uuid": "alias", "phase": phase}
+    assert not (folder / "traces.jsonl").exists()
+
+
 def test_device_probe_rechecks_shared_input_pass_on_independent_tensors(monkeypatch, tmp_path):
     shared, separate = _cpu_probes(
         monkeypatch, tmp_path, torch.tensor([[1, 2]], dtype=torch.bfloat16), lambda x: x,
@@ -505,7 +683,8 @@ def test_device_probe_rechecks_shared_input_pass_on_independent_tensors(monkeypa
     assert shared["evaluation"]["status"] == "PASSED" and shared["provenance"]["input_risk"]
     assert separate["evaluation"]["status"] == "INCORRECT_NUMERICAL"
     assert separate["evaluation"]["error_details"] == [
-        {"output": 0, "coordinate": [0, 1], "actual": 9.0, "reference": 2.0, "nonfinite": 0}
+        {"output": 0, "coordinate": [0, 1], "actual": 9.0, "reference": 2.0, "nonfinite": 0,
+         "numel": 2, "exact_unequal_by_flat_chunk": [0, 1]}
     ]
 
 
@@ -702,3 +881,147 @@ def test_spec_cannot_import_a_public_input_or_linked_external_file(task, tmp_pat
     assert "only paths" in artifacts.freeze(root, workspace, "t", "", None)["error"]
     (workspace / "sources/bad").symlink_to(tmp_path / "outside")
     assert "linked source" in artifacts.freeze(root, workspace, "t", "", None)["error"]
+
+
+def test_type_checks_follow_exact_local_sdk_overload_only(tmp_path, index):
+    from scripts import probe_ascendc_overloads as probes
+    from workflow.controlled.knowledge import pin_type_checks
+
+    index.update(toolkit=str(tmp_path), target_version="local")
+    for rel in probes.HEADERS:
+        header = tmp_path / rel
+        header.parent.mkdir(parents=True, exist_ok=True)
+        header.write_text("")
+    rel = probes.HEADERS[0]
+    header = tmp_path / rel
+    header.write_text("template <typename T>\n"
+                      "__aicore__ inline void Func(const LocalTensor<T>& a, const LocalTensor<T>& b, "
+                      "const int32_t& n);\ninline void Func(int x);\n")
+    with sqlite3.connect(index["path"]) as db:
+        db.execute("INSERT INTO symbols VALUES(6,'Func','func','func',?,'',1,'local','void Func();')", (rel,))
+    path = tmp_path / "probe.json"
+    data = {"soc": "Ascend910B2C", "arch": "dav-c220-vec", "sdk": "local",
+            "headers": probes.header_hashes(tmp_path),
+            "rows": [{"header_path": rel, "line_no": 1, "name": "Func",
+                      "compiled": ["float", "PRIVATE_SOLUTION"], "rejected": ["int16_t"],
+                      "stderr": "PRIVATE_SOLUTION"}]}
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="SDK or device"):
+        pin_type_checks(index, "other", path)
+    with pytest.raises(ValueError, match="SDK or device"):
+        pin_type_checks({**index, "target_version": "old"}, data["soc"], path)
+    pin_type_checks(index, data["soc"], path)
+    rows = lookup(index, "symbol", "Func")["results"]
+    assert rows[0]["type_check"] == {"compiled": ["float"], "rejected": ["int16_t"]}
+    assert "type_check" not in rows[1] and "PRIVATE_SOLUTION" not in json.dumps(index)
+    header.write_text("// changed\n" + header.read_text())
+    with pytest.raises(ValueError, match="different interface"):
+        pin_type_checks(index, data["soc"], path)
+
+
+def test_diagnostic_unequal_counts_are_bounded_and_show_nonfinite_and_local_errors():
+    original = torch.arange(10, dtype=torch.float32)
+    got = original.clone()
+    got[0] = float("nan")
+    got[2] += 1e-6
+    got[-1] = 0
+    row = error_details([got], [original])[0]
+    assert row["coordinate"] == [0] and row["actual"] == "nan" and row["nonfinite"] == 1
+    assert row["numel"] == 10 and row["exact_unequal_by_flat_chunk"] == [2, 0, 0, 1]
+    assert json.loads(json.dumps(row, allow_nan=False)) == row
+    b = torch.zeros(128, 256, dtype=torch.bfloat16).T
+    a = torch.ones_like(b)
+    assert error_details([a], [b])[0]["exact_unequal_by_flat_chunk"] == [8192] * 4
+    assert error_details([torch.tensor(0)], [torch.tensor(0)])[0]["exact_unequal_by_flat_chunk"] == [0]
+
+
+@pytest.mark.parametrize("filename", ["acl_base.h", "acl_base_rt.h"])
+def test_host_query_result_and_constant_come_from_local_acl(tmp_path, index, filename):
+    header = tmp_path / "include" / "acl" / filename
+    header.parent.mkdir(parents=True)
+    header.write_text("typedef int aclError;\nstatic const int ACL_SUCCESS = 0;\n"
+                      "static const int ACL_OTHER = 42;\nstatic const int ACL_SUCCESS = PRIVATE_SOLUTION();\n")
+    index.update(toolkit=str(tmp_path), target_version="local")
+    alias, = lookup(index, "symbol", "aclError")["results"]
+    status, = lookup(index, "symbol", "ACL_SUCCESS")["results"]
+    assert alias["signature"] == "typedef int aclError;" and alias["line_no"] == 1
+    assert status["signature"] == "static const int ACL_SUCCESS = 0;" and status["line_no"] == 2
+    assert status["header_path"] == f"include/acl/{filename}" and status["origin"] == "target_header"
+    assert not lookup(index, "symbol", "ACL_OTHER")["results"]
+    assert not lookup(index, "symbol", "aclSuccess")["results"]
+
+
+def test_host_acl_queries_read_only_declared_runtime_interfaces(tmp_path, index):
+    header = tmp_path / "include/acl/acl_rt.h"
+    header.parent.mkdir(parents=True)
+    header.write_text(
+        "typedef enum {\n    ACL_DEV_ATTR_VECTOR_CORE_NUM = 201, // PRIVATE_SOLUTION\n"
+        "    ACL_DEV_ATTR_UNRELATED = 32,\n} aclrtDevAttr;\n"
+        "ACL_FUNC_VISIBILITY aclError aclrtGetDeviceInfo(uint32_t deviceId, aclrtDevAttr attr, int64_t* value);\n"
+        "ACL_FUNC_VISIBILITY aclError aclrtGetDevice(int32_t* value) { PRIVATE_SOLUTION(); }\n"
+    )
+    index.update(toolkit=str(tmp_path), target_version="local")
+    fn = lookup(index, "symbol", "aclrtGetDeviceInfo")["results"]
+    assert len(fn) == 1 and fn[0]["line_no"] == 5 and fn[0]["origin"] == "target_header"
+    value = lookup(index, "symbol", "aclrtDevAttr")["results"][0]
+    assert "VECTOR_CORE_NUM" in value["signature"] and value["partial"]
+    assert "PRIVATE_SOLUTION" not in json.dumps(value) and "UNRELATED" not in value["signature"]
+    assert not lookup(index, "symbol", "aclrtGetDevice")["results"]
+
+
+def test_device_event_types_are_distinct_and_only_unconditional_enumerators_are_visible(tmp_path, index):
+    index.update(toolkit=str(tmp_path), target_version="local")
+    base = tmp_path / f"{platform.machine()}-linux/ascendc/include/basic_api/impl"
+    base.mkdir(parents=True)
+    (base / "kernel_event.h").write_text(
+        "namespace AscendC {\nenum class HardEvent : uint8_t {\n"
+        "    MTE2_V, // PRIVATE_SOLUTION\n    V_MTE2,\n};\nvoid PRIVATE_SOLUTION();\n}\n"
+    )
+    (base / "kernel_tensor_base.h").write_text(
+        "namespace AscendC {\nusing TBufHandle = uint8_t*;\nusing TEventID = int8_t;\n"
+        "using PRIVATE_SOLUTION = int;\n}\n"
+    )
+    compiler = tmp_path / "tools/ccec_compiler/lib/clang/15/include"
+    compiler.mkdir(parents=True)
+    (compiler / "cce_aicore_intrinsics.h").write_text(
+        "typedef enum { PRIVATE_SOLUTION, } other_t;\n"
+        "typedef enum {\n    PIPE_V = 0, // {PRIVATE_SOLUTION}\n    PIPE_MTE2,\n"
+        "#if TEST\n    PRIVATE_SOLUTION,\n#endif\n} pipe_t;\n"
+    )
+    event, = lookup(index, "symbol", "AscendC::HardEvent")["results"]
+    alias, = lookup(index, "symbol", "TEventID")["results"]
+    pipe, = lookup(index, "symbol", "pipe_t")["results"]
+    assert "MTE2_V" in event["signature"] and not event["partial"] and event["line_no"] == 2
+    assert alias["signature"] == "using TEventID = int8_t;" and alias["scope"] == "AscendC"
+    assert "PIPE_MTE2" in pipe["signature"] and pipe["partial"] and pipe["line_no"] == 8
+    assert "PRIVATE_SOLUTION" not in json.dumps([event, alias, pipe])
+    assert not lookup(index, "symbol", "PRIVATE_SOLUTION")["results"]
+
+
+def test_matrix_type_exposes_only_template_parameters_from_the_named_header(tmp_path, index):
+    index.update(toolkit=str(tmp_path), target_version="local")
+    path = tmp_path / f"{platform.machine()}-linux/ascendc/include/highlevel_api/impl/matmul/utils/matmul_type_def.h"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "namespace AscendC {\ntemplate <TPosition P, CubeFormat F, typename T,\n"
+        "          bool TRANS = false, LayoutMode L = LayoutMode::NONE>\n"
+        "struct MatmulType {\n    void PRIVATE_SOLUTION() {}\n};\n"
+        "struct MatmulTypeWithScale { int PRIVATE_SOLUTION; };\n}\n"
+    )
+    row, = lookup(index, "symbol", "MatmulType")["results"]
+    assert row["origin"] == "target_header" and row["line_no"] == 4 and row["partial"]
+    assert row["signature"].endswith("LayoutMode::NONE> struct MatmulType;")
+    assert "{" not in row["signature"] and "PRIVATE_SOLUTION" not in json.dumps(row)
+    assert not lookup(index, "symbol", "MatmulTypeWithScale")["results"]
+
+
+def test_matrix_tiling_and_global_format_declarations_are_not_interchangeable(index):
+    with sqlite3.connect(index["path"]) as db:
+        for number, (file, value) in enumerate([("matmul_config.h", "ND"), ("matmul_tiling_base.h", "NZ")], 6):
+            db.execute("INSERT INTO symbols VALUES(?, 'CubeFormat','cubeformat','enum',?,'/private',3,'8.3.RC1',?)",
+                       (number, f"highlevel_api/lib/matrix/matmul/{file}", "enum class CubeFormat { " + value + " };"))
+    rows = lookup(index, "symbol", "CubeFormat")["results"]
+    assert {row["scope"] for row in rows} == {"global", "matmul_tiling"}
+    assert not lookup(index, "symbol", "AscendC::CubeFormat")["results"]
+    item, = lookup(index, "symbol", "matmul_tiling::CubeFormat")["results"]
+    assert item["scope"] == "matmul_tiling" and "NZ" in item["signature"]

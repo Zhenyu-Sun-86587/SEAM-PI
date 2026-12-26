@@ -69,9 +69,10 @@ phases:
     output_as: response
     output_schema:
       type: object
-      required: [verdict, evidence, scope, next_check]
+      required: [verdict, finding, evidence, scope, next_check]
       properties:
         verdict: {enum: [answered, narrowed, unresolved]}
+        finding: {type: string, minLength: 1}
         evidence: {type: array, items: {type: string}}
         scope: {type: string}
         next_check: {type: string}

@@ -166,7 +166,14 @@ def error_details(actual, expected) -> list:
                 {"output": i, "actual_shape": list(got.shape), "expected_shape": list(want.shape)}
             )
             continue
-        delta = (got.cpu().double() - want.cpu().double()).abs()
+        actual_cpu = got.detach().cpu()
+        expected_cpu = want.detach().cpu()
+        delta = (actual_cpu.double() - expected_cpu.double()).abs()
+        # A single worst value cannot distinguish an isolated deviation from
+        # an entire missing region. Only describe outputs the evaluator rejected.
+        # These exact comparisons never enter its tolerance or scoring logic.
+        unequal = actual_cpu.ne(expected_cpu).reshape(-1)
+        chunks = torch.tensor_split(unequal, min(4, unequal.numel()))
         flat = int(delta.nan_to_num(nan=float("inf"), posinf=float("inf")).argmax())
         coords = []
         for size in reversed(delta.shape):
@@ -177,9 +184,11 @@ def error_details(actual, expected) -> list:
             {
                 "output": i,
                 "coordinate": list(point),
-                "actual": _number(got[point]),
-                "reference": _number(want[point]),
+                "actual": _number(actual_cpu[point]),
+                "reference": _number(expected_cpu[point]),
                 "nonfinite": int((~torch.isfinite(delta)).sum()),
+                "numel": unequal.numel(),
+                "exact_unequal_by_flat_chunk": [int(part.count_nonzero()) for part in chunks],
             }
         )
     return details
@@ -330,6 +339,15 @@ def probe(directory: Path, definition, solution, independent: bool, markers=None
     fn = getattr(module, solution.get_entry_symbol())
     evaluator = DefaultEvaluator()
     indices = load(directory, "case_indices.json") if hasattr(config, "case_index") else {}
+
+    def checkpoint(uuid: str, phase: str) -> None:
+        # Leave a diagnostic boundary even if the process dies before the
+        # first trace. Do not add synchronization or time the operator here.
+        if directory.name.startswith("fast-"):
+            tmp = directory / "progress.tmp"
+            tmp.write_text(json.dumps({"uuid": uuid, "phase": phase}), encoding="utf-8")
+            tmp.replace(directory / "progress.json")
+
     for line in (directory / "workload.jsonl").read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
@@ -348,6 +366,7 @@ def probe(directory: Path, definition, solution, independent: bool, markers=None
             provenance["input_source"] = "KernelBench.build_baseline+oracle_markers"
             provenance["markers"] = markers
         stage = "reference"
+        checkpoint(workload.uuid, "reference")
         try:
             baseline, initial = _baseline(
                 evaluator, definition, workload, "npu:0", config, independent, markers
@@ -372,8 +391,11 @@ def probe(directory: Path, definition, solution, independent: bool, markers=None
                 return result
 
             stage = "candidate"
+            checkpoint(workload.uuid, "evaluation")
             trace = evaluator.evaluate(definition, workload, observe, baseline, config)
+            checkpoint(workload.uuid, "synchronize")
             torch.npu.synchronize()
+            checkpoint(workload.uuid, "postcheck")
             if _observed_device(torch.npu, visible) != provenance["device"]:
                 provenance["device"] = None
             ev = trace.evaluation
@@ -400,6 +422,7 @@ def probe(directory: Path, definition, solution, independent: bool, markers=None
         }
         with (directory / "traces.jsonl").open("a", encoding="utf-8") as stream:
             print(json.dumps(row, ensure_ascii=False, allow_nan=False), file=stream)
+        checkpoint(workload.uuid, "recorded")
 
 
 def main():

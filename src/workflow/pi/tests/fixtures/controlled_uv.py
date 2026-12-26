@@ -42,7 +42,7 @@ scenario = (Path.cwd() / "scenario").read_text().strip()
 if operation == "build":
     if scenario == "slow_build":
         import time
-        time.sleep(3)
+        time.sleep(8)
     if scenario == "unsupported_build" or (scenario == "regression_build" and "FIXED" in source):
         sys.exit(78)
     if "BAD_CALL" in source:
@@ -73,6 +73,14 @@ if full and scenario == "duplicate":
 with (Path.cwd() / "executions.jsonl").open("a") as log:
     print(json.dumps({"task": str(task), "traces": str(traces), "operation": operation, "verify": verify,
                       "uuids": [w["uuid"] for w in rows], "sync": sync}), file=log)
+if not full and (scenario == "fast_host_timeout" or (scenario == "fast_and_full_timeout" and "STALL" in source)):
+    import time
+    if scenario == "fast_and_full_timeout":
+        (task / "progress.json").write_text(json.dumps({"uuid": rows[0]["uuid"], "phase": "evaluation"}))
+    time.sleep(8)
+if full and scenario in ("repeated_host_timeout", "fast_and_full_timeout") and "STALL" in source:
+    import time
+    time.sleep(8)
 if full and attempt == 1:
     if scenario == "transient_crash":
         sys.exit(17)
@@ -206,6 +214,15 @@ with traces.open("w") as stream:
         if scenario == "independent_legacy_hash" and full:
             meta["input_sha256"] = hashlib.sha256(key.encode()).hexdigest()
             del meta["input_fingerprint"]
+        if "STREAM_FAULT" in source and not full:
+            if key == rows[0]["uuid"]:
+                status, message = "RUNTIME_ERROR", "507035"
+                evaluation["stage"] = "candidate"
+                if scenario == "stream_drift" and task.name.startswith("diagnose-"):
+                    meta["input_fingerprint"] = "different"
+            else:
+                status, message = "RUNTIME_ERROR", "unusable stream"
+                evaluation["stage"] = "reference"
         evaluation.update(status=status, log=message)
         trace = {"workload": row, "evaluation": evaluation}
         if full and scenario.startswith(("bare_", "copy_")):

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { promisify } from 'node:util'
 import { createHash } from 'node:crypto'
@@ -11,6 +12,7 @@ import { test, type TestContext } from 'node:test'
 import { createFauxCore, fauxAssistantMessage, fauxToolCall, getCurrentTools, type TranscriptContext } from '@earendil-works/pi-ai'
 import { SessionManager } from '@earendil-works/pi-coding-agent'
 import { SeamController } from '../src/controller.js'
+import { ToolProgress } from '../src/controlled/progress.js'
 import { roleTools } from '../src/controlled/tools.js'
 import type { Limits } from '../src/controlled/budget.js'
 
@@ -44,8 +46,7 @@ async function fixture(t: TestContext, scenario = 'repair', controlledBudget: Pa
   await writeFile(runtime, `#!/bin/sh
 case "$*" in
   *--version*) echo 'Python 3.12' ;;
-  *is_available*) printf '2.6\\nTrue\\n' ;;
-  *device_count*) printf '1\\nAscend910B\\n' ;;
+  *is_available*) echo '{"torch_version":"2.6","torch_npu_version":"2.6","npu_available":true,"device_count":1,"device_names":["Ascend910B"],"apis":[]}' ;;
   *) echo 'True' ;;
 esac
 `, { mode: 0o755 })
@@ -143,7 +144,7 @@ test('empty lookups and blank or repeated writes give way to one investigation a
     ctx => { notices.push(lastBody(ctx)); return query }, query,
     ctx => {
       ticket = JSON.parse(lastBody(ctx).split('\n').at(-2)!)
-      return json({ verdict: 'narrowed', evidence: ['card'], scope: 'input', next_check: 'verify the draft signature' })
+      return json({ verdict: 'narrowed', evidence: ['card'], scope: 'input', finding: 'The card specifies the input format', next_check: 'verify the draft signature' })
     },
     ...initial('OK').slice(0, -1), ctx => { notices.push(lastBody(ctx)); return submit },
   ])
@@ -153,6 +154,7 @@ test('empty lookups and blank or repeated writes give way to one investigation a
   assert.match(notices[0]!, /consult/)
   assert.match(notices[1]!, /Two more/)
   assert.match(notices[2]!, /submit now/)
+  assert.match(notices[2]!, /"action":"submit"/)
   const turns = result.decisions.filter(d => d.event === 'tool_turn')
   assert.deepEqual(turns.slice(0, 6).map(d => d.idle_turns), [1, 2, 3, 4, 5, 6])
   assert.deepEqual(turns.filter(d => d.signal).map(d => d.signal), ['no_new_evidence', 'no_new_evidence', 'submit_candidate'])
@@ -163,10 +165,106 @@ test('empty lookups and blank or repeated writes give way to one investigation a
   assert.equal(result.decisions.filter(d => d.event === 'compile').length, 1)
 })
 
+test('two turns rewriting a ready draft request an action without auto-submitting or commissioning an oracle', async t => {
+  const { run, faux } = await fixture(t)
+  const same = () => tool('write', { path: 'sources/main.py', content: source('OK') })
+  let hint = ''
+  let names: string[] = []
+  faux.setResponses([...initial('OK').slice(0,-1), same(), same(), ctx => {
+    names = getCurrentTools(ctx.messages).map(t => t.name)
+    hint = lastBody(ctx)
+    return stop
+  }])
+  const result = await run()
+  assert.equal(result.state.reason, 'no_verifiable_solution', result.details)
+  assert.deepEqual(names, [])
+  assert.match(hint, /unchanged files/)
+  assert.equal(result.decisions.filter(d => d.signal === 'request_decision').length, 1)
+  assert.ok(!result.decisions.some(d => d.role === 'oracle' || d.event === 'pack'))
+})
+
+test('the draft reminder counts only later tokens and defers to evidence, missing files and investigations', () => {
+  const p = new ToolProgress()
+  p.addGeneration(41_000)
+  p.edited = true
+  assert.equal(p.finish(false, false, true).signal, 'submit_candidate')
+  p.addGeneration(15_999)
+  p.edited = true
+  assert.equal(p.checkSources, false)
+  assert.equal(p.finish(false, false, true).signal, undefined)
+  p.addGeneration(1)
+  p.edited = true
+  assert.equal(p.checkSources, true)
+  p.note('new declaration')
+  assert.equal(p.finish(false, false, true).signal, undefined)
+  for (const [oracle, paused, ready] of [[true, false, true], [false, true, true], [false, false, false]] as const) {
+    p.edited = true
+    assert.equal(p.finish(oracle, paused, ready).signal, undefined)
+  }
+  p.edited = true
+  const decision = p.finish(false, false, true)
+  assert.equal(decision.signal, 'request_decision')
+  assert.equal(decision.decision_delay_tokens, 16_000)
+})
+
+test('a long revision of a ready draft pauses tools once and lets the developer decline submission', async t => {
+  const { run, faux } = await fixture(t)
+  let hint = ''
+  let names: string[] = []
+  // The faux provider counts one output token per four characters.
+  const revision = fauxAssistantMessage([{ type: 'thinking', thinking: 'a'.repeat(64_000) },
+    fauxToolCall('edit', { path: 'sources/main.py', oldText: 'OK', newText: 'FIXED' })], { stopReason: 'toolUse' })
+  faux.setResponses([...initial('OK').slice(0,-1), revision, ctx => {
+    hint = lastBody(ctx)
+    names = getCurrentTools(ctx.messages).map(t => t.name)
+    return stop
+  }])
+  const result = await run()
+  assert.equal(result.state.reason, 'no_verifiable_solution', result.details)
+  assert.deepEqual(names, [])
+  assert.match(hint, /since the draft was ready/)
+  assert.equal(result.decisions.filter(d => d.signal === 'request_decision').length, 1)
+  assert.ok(!result.decisions.some(d => d.role === 'oracle' || d.event === 'pack'))
+})
+
+test('a useful edit between identical writes preserves the tools and the normal workflow', async t => {
+  const { run, faux } = await fixture(t)
+  const same = (v: string) => tool('write', { path: 'sources/main.py', content: source(v) })
+  let names: string[] = []
+  faux.setResponses([...initial('OK').slice(0,-1), same('OK'), edit('OK','FIXED'), same('FIXED'), ctx => {
+    names = getCurrentTools(ctx.messages).map(t => t.name)
+    return submit
+  }])
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  assert.ok(names.includes('write') && names.includes('edit'))
+  assert.ok(!result.decisions.some(d => d.signal === 'request_decision'))
+})
+
+test('evidence accepts exact prepared card names without reading arbitrary files or counting aliases twice', async t => {
+  const { run, faux } = await fixture(t)
+  const file = '02_datacopy_tail_alignment.md'
+  const excerpts: string[] = []
+  faux.setResponses([
+    tool('evidence', { id: 'card', file }),
+    ctx => { excerpts.push(lastBody(ctx, 'toolResult')); return tool('evidence', { id: 'research', file }) },
+    ctx => { excerpts.push(lastBody(ctx, 'toolResult')); return tool('evidence', { id: 'research', file: '../' + file }) },
+    stop,
+  ])
+  const result = await run()
+  const knowledge = (await parse(join(result.directory, 'research.json'))).knowledge
+  const expected = knowledge.cards.filter((c: any) => c.source_path === file)
+  assert.ok(expected.length > 0)
+  assert.deepEqual(JSON.parse(excerpts[0]!), { cards: expected })
+  assert.equal(excerpts[1], excerpts[0])
+  assert.equal(result.decisions.filter(d => d.event === 'tool_turn')[1].added, 0)
+  assert.ok(result.decisions.some(d => d.event === 'denied' && /Unknown evidence file/.test(d.reason)))
+})
+
 test('rereading a supplied card and writing whitespace cannot renew a stalled investigation', async t => {
   const { run, faux } = await fixture(t)
   const reread = tool('lookup', { mode: 'example', query: 'DataCopyPad' })
-  const unresolved = json({ verdict: 'unresolved', evidence: [], scope: 'draft', next_check: 'implement the kernel' })
+  const unresolved = json({ verdict: 'unresolved', evidence: [], scope: 'draft', finding: 'Missing draft implementation', next_check: 'implement the kernel' })
   faux.setResponses([reread, reread, reread, reread, reread, reread, unresolved,
     tool('write', { path: 'sources/empty.cpp', content: ' \n' }), reread, reread, reread, reread, reread])
   const result = await run()
@@ -179,6 +277,23 @@ test('rereading a supplied card and writing whitespace cannot renew a stalled in
   assert.equal(result.decisions.filter(d => d.event === 'compile').length, 0)
 })
 
+test('a repair resets idle turns but does not make an initial SDK card new again', async t => {
+  const { run, faux } = await fixture(t)
+  const reread = tool('lookup', { mode: 'example', query: 'DataCopyPad' })
+  faux.setResponses([...initial('BAD_CALL'), reread,
+    tool('read', { path: 'workload.jsonl', offset: 30, limit: 30 }),
+    edit('BAD_CALL', 'FIXED'), submit])
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  const lookup = result.decisions.find(d => d.event === 'tool' && d.name === 'lookup')
+  const answer = await parse(join(result.directory, 'records', lookup.id + '.json'))
+  assert.ok(answer.results.length > 0 && !lookup.repeated)
+  assert.equal(lookup.new_items, 0)
+  const turns = result.decisions.filter(d => d.event === 'tool_turn' && d.seq > lookup.seq)
+  assert.deepEqual(turns.slice(0, 2).map(d => d.idle_turns), [1, 0])
+  assert.equal(result.decisions.filter(d => d.event === 'session').length, 1)
+})
+
 test('new pages allow continued research after a no-edit hint, without a forced investigation', async t => {
   const { run, faux } = await fixture(t)
   const page = (offset: number) => tool('read', { path: 'workload.jsonl', offset, limit: 30 })
@@ -187,6 +302,7 @@ test('new pages allow continued research after a no-edit hint, without a forced 
     page(150), page(180), ...initial('OK')])
   const result = await run()
   assert.equal(result.status, 'complete', result.details)
+  assert.match(hint, /last 4 tool turns/)
   assert.match(hint, /compilable candidate/)
   assert.ok(!result.sessions.oracle)
   assert.equal(result.decisions.filter(d => d.signal === 'no_edit').length, 1)
@@ -206,6 +322,23 @@ test('a Python syntax failure returns a precise location and source before any c
   assert.match(diagnostic, /"line":\s*2/)
   assert.equal(result.decisions.filter(d => d.event === 'compile').length, 1)
 })
+
+for (const scenario of ['stream_fault', 'stream_drift']) {
+  test('a candidate fault followed by reference errors requires a comparable fresh replay: ' + scenario, async t => {
+    const { faux, run, kb } = await fixture(t, scenario)
+    faux.setResponses([...scoped('STREAM_FAULT'), edit('STREAM_FAULT', 'FIXED'), submit])
+    const result = await run()
+    const trials = await lines(join(kb, 'executions.jsonl'))
+    const replay = trials.filter(e => e.traces.includes('/diagnose-'))
+    assert.equal(replay.length, 1, result.details)
+    assert.deepEqual(replay[0].uuids, trials.find(e => e.traces.includes('/fast-')).uuids.slice(0, 1))
+    assert.equal(replay[0].sync, 'async')
+    const first = result.decisions.find(d => d.event === 'fast')
+    assert.equal(first.after.route, scenario === 'stream_fault' ? 'develop' : 'full')
+    assert.equal(trials.filter(e => e.operation === 'full').length, 2)
+    assert.equal(result.status, 'complete', result.details)
+  })
+}
 
 test('compiled worker repairs first error in the same session and publishes only after clean full verification', async t => {
   const { faux, run, workspace, kb } = await fixture(t)
@@ -335,6 +468,52 @@ test('revoked passes retain evidentiary value when the retry contradicts a full-
   await assert.rejects(stat(join(workspace, 'solution.json')), /ENOENT/)
 })
 
+for (const builds of [5, 6]) {
+  test('two full timeouts return to development and require a fresh passing pair with ' + builds + ' builds', async t => {
+    const { run, faux, kb } = await fixture(t, 'fast_and_full_timeout', { fullSeconds: 2, probeSeconds: 2, builds })
+    let feedback = ''
+    faux.setResponses([...initial('STALL'), ctx => {
+      feedback = latest(ctx)
+      return edit('STALL', 'FIXED')
+    }, submit])
+    const result = await run()
+    assert.equal(result.status, 'complete', result.details)
+    const retry = result.decisions.find(d => d.reason === 'repeated_full_timeout')
+    assert.ok(retry && retry.after.can_edit)
+    assert.equal(new Set(retry.evidence).size, 2)
+    assert.match(feedback, /full_timeouts/)
+    assert.match(feedback, /Cause unknown/)
+    assert.match(feedback, /last_phase/)
+    const fast = result.decisions.find(d => d.reason === 'fast_timeout')
+    const timeout = await parse(join(result.directory, 'records', fast.evidence[0] + '.json'))
+    const marker = await parse(join(result.directory, timeout.probe.path))
+    assert.deepEqual(timeout.probe.progress, { uuid: marker.uuid, last_phase: 'evaluation', verdict: null })
+    for (const id of retry.evidence) {
+      const event = await parse(join(result.directory, 'records', id + '.json'))
+      assert.equal(event.action, 'full')
+      assert.equal(event.candidate_sha256, retry.after.candidate_sha256)
+      assert.ok(!result.state.evidence.includes(id))
+    }
+    assert.notEqual(result.state.candidate_sha256, retry.after.candidate_sha256)
+    const full = (await lines(join(kb, 'executions.jsonl'))).filter(e => e.operation === 'full')
+    assert.deepEqual(full.map(e => e.verify), [false, false, false, true])
+    assert.equal(new Set(full.map(e => e.traces)).size, 4)
+    assert.equal(result.state.budget.builds, 0)
+  })
+}
+
+for (const builds of [4, 6]) {
+  test('two full timeouts cannot authorize re-evaluating unchanged code with ' + builds + ' builds', async t => {
+    const { run, faux, workspace, kb } = await fixture(t, 'repeated_host_timeout', { fullSeconds: 2, builds })
+    faux.setResponses([...initial('STALL'), edit('variant =', '# comment only\nvariant ='), submit])
+    const result = await run()
+    assert.equal(result.status, 'failed', result.details)
+    assert.equal(result.state.reason, builds === 4 ? 'budget_exhausted' : 'repeated_evaluation_timeout')
+    assert.equal((await lines(join(kb, 'executions.jsonl'))).filter(e => e.operation === 'full').length, 2)
+    await assert.rejects(stat(join(workspace, 'solution.json')), /ENOENT/)
+  })
+}
+
 test('a retry cannot spend the last build reserved for clean verification', async t => {
   const { run, faux, kb } = await fixture(t, 'transient_crash', { builds: 3 })
   faux.setResponses(initial('OK'))
@@ -350,10 +529,35 @@ test('auto leases select the same available device for diagnostics and each offi
   assert.equal(result.status, 'complete', result.details)
   const events = await lines(join(kb, 'executions.jsonl'))
   assert.deepEqual(events.map(e => e.operation), ['probe', 'full', 'full'])
+  const leases = await lines(join(result.directory, 'leases.jsonl'))
+  assert.deepEqual(leases.map(l => [l.action, l.device]), [['fast', 3], ['full', 3], ['verify', 3]])
   for (const event of events) {
     const rows = await lines(event.traces)
     assert.ok(rows.length && rows.every(row => row.provenance.device === 3))
   }
+})
+
+test('auto mode skips a busy card for fast and full runs and retains the environment cooldown', async t => {
+  const { run, faux, root } = await fixture(t, 'environment_failure')
+  process.env.SEAM_ASCEND_DEVICE = 'auto'
+  process.env.SEAM_NPU_POOL = '2,7'
+  const holder = spawn(python, ['-c', [
+    'from pathlib import Path',
+    'import time,fcntl',
+    'Path("pool").mkdir(exist_ok=True)',
+    'fd = open("pool/card_2.lock", "w")',
+    'fcntl.flock(fd, fcntl.LOCK_EX)',
+    'print("locked", flush=True)',
+    'time.sleep(30)',
+  ].join('\n')], { cwd: root })
+  t.after(() => { if (holder.exitCode === null) holder.kill() })
+  await once(holder.stdout, 'data')
+  faux.setResponses(initial('OK'))
+  const result = await run()
+  assert.equal(result.status, 'blocked', result.details)
+  const leases = await lines(join(result.directory, 'leases.jsonl'))
+  assert.deepEqual(leases.map(l => [l.action, l.device]), [['fast', 7], ['full', 7]])
+  assert.equal((await parse(join(root, 'pool/card_7.cooldown'))).reason, 'kernel_eval_env_fault')
 })
 
 test('a new full-only counterexample reaches the developer as original evidence and becomes a fast regression', async t => {
@@ -525,7 +729,7 @@ test('BatchMatmul-038: real tools cannot edit or replace while paused; a stable 
       evidence = result.id
       sha = result.candidate_sha256
       checks.push(String(result.stable && result.comparable && result.fix_direction))
-      return json({ verdict: 'narrowed', evidence: [evidence], scope: '038 singleton', next_check: 'async regression' })
+      return json({ verdict: 'narrowed', evidence: [evidence], scope: '038 singleton', finding: 'Only the singleton failed', next_check: 'async regression' })
     },
     ctx => { checks.push(latest(ctx)); return resume(sha, evidence, uuid) },
     edit('ASYNC_BAD', 'FIXED'), submit,
@@ -569,7 +773,7 @@ test('progress is not cut off by the old stagnation threshold; the first repeate
     ...initial('BAD_CALL'), edit('BAD_CALL', 'BAD_CALL v2'), submit,
     context => {
       tools = getCurrentTools(context.messages).map(t => t.name)
-      return json({ verdict: 'unresolved', evidence: [], scope: 'compile', next_check: 'check host declaration' })
+      return json({ verdict: 'unresolved', evidence: [], scope: 'compile', finding: 'The declaration is missing', next_check: 'check host declaration' })
     },
     edit('v2', 'revision_3'), submit, edit('revision_3', 'revision_4'), submit, edit('revision_4', 'revision_5'), submit,
     edit('BAD_CALL revision_5', 'FIXED'), submit,
@@ -618,7 +822,7 @@ test('different consultation tickets are isolated; unreferenced conclusions neve
     ...initial('NEW_BAD'), consult,
     ctx => {
       firstTicket = JSON.parse(lastBody(ctx).split('\n').at(-2)!).id
-      return json({ verdict: 'unresolved', evidence: [], scope: 'private-first-answer', next_check: 'consider the host queue' })
+      return json({ verdict: 'unresolved', evidence: [], scope: 'private-first-answer', finding: 'The queue is not verified', next_check: 'consider the host queue' })
     },
     json({ action: 'consult', question: 'Does the precision branch apply?', criterion: 'Match the failed dtype' }),
     ctx => {
@@ -627,7 +831,7 @@ test('different consultation tickets are isolated; unreferenced conclusions neve
     },
     ctx => {
       firstRead = lastBody(ctx)
-      return json({ verdict: 'answered', evidence: [firstTicket], scope: 'trust-me', next_check: 'deliver' })
+      return json({ verdict: 'answered', evidence: [firstTicket], scope: 'trust-me', finding: 'An earlier ticket claimed a match', next_check: 'deliver' })
     },
     ctx => { seen.push(latest(ctx)); return stop },
   ])
@@ -643,6 +847,67 @@ test('different consultation tickets are isolated; unreferenced conclusions neve
   assert.ok(!result.decisions.some(d => d.reason === 'correct_evidence'))
   assert.equal(result.decisions.filter(d => d.event === 'session' && d.role === 'oracle').length, 2)
   assert.equal(result.decisions.filter(d => d.event === 'prediction').length, 0)
+})
+
+for (const oracleTokens of [2048, 4096, null]) {
+  test('a limited investigation stops tools only near its final thinking allowance: ' + oracleTokens, async t => {
+    const { faux, run } = await fixture(t, 'repair', { oracleTokens, thinkingTokens: 1024 })
+    let evidence = '', prompt = '', returned = ''
+    const tools: string[][] = []
+    faux.setResponses([...initial('BAD_CALL'), consult,
+      ctx => {
+        evidence = JSON.parse(lastBody(ctx).split('\n').at(-2)!).facts.id
+        tools.push(getCurrentTools(ctx.messages).map(t => t.name))
+        return tool('read', { path: 'sources/main.py' })
+      },
+      ctx => {
+        tools.push(getCurrentTools(ctx.messages).map(t => t.name))
+        prompt = latest(ctx)
+        return json({ verdict: 'narrowed', scope: 'compiler', evidence: [evidence], finding: 'observed',
+          next_check: 'verify declaration' })
+      },
+      ctx => { returned = lastBody(ctx); return edit('BAD_CALL', 'FIXED') }, submit])
+    const result = await run()
+    const limited = oracleTokens === 2048
+    assert.equal(result.status, 'complete', result.details)
+    assert.ok(tools[0]!.includes('read'))
+    assert.deepEqual(tools[1], limited ? [] : tools[0])
+    assert.equal(prompt.includes('Tools are paused'), limited)
+    const prompts = result.decisions.filter(d => d.signal === 'request_finding')
+    assert.equal(prompts.length, limited ? 1 : 0)
+    if (limited) assert.equal(prompts[0].oracle_tokens_left, prompts[0].budget.oracleTokens)
+    assert.equal(JSON.parse(returned.split('\n').at(-2)!).consultation.verdict, 'narrowed')
+    assert.equal(result.decisions.filter(d => d.event === 'model_request' && d.role === 'oracle').length, 2)
+  })
+}
+
+test('oracle contract corrections cannot silently drop a finding while fixing next_check', async t => {
+  const { faux, run } = await fixture(t, 'repair', { oracleTokens: 4096 })
+  const reply = { verdict: 'narrowed', scope: 'draft', next_check: 'verify declaration' }
+  let id = '', advice: any
+  const corrections: string[] = []
+  faux.setResponses([...initial('BAD_CALL'), consult,
+    ctx => {
+      id = JSON.parse(lastBody(ctx).split('\n').at(-2)!).facts.id
+      return json({ ...reply, evidence: [id], finding: 'observed error', next_check: null })
+    },
+    ctx => { corrections.push(latest(ctx)); return json({ ...reply, evidence: [id] }) },
+    ctx => {
+      corrections.push(latest(ctx))
+      return json({ ...reply, evidence: [id], finding: 'observed error' })
+    },
+    ctx => {
+      advice = JSON.parse(lastBody(ctx).split('\n').at(-2)!).consultation
+      return edit('BAD_CALL', 'FIXED')
+    }, submit])
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  assert.equal(corrections.length, 2)
+  assert.match(corrections[0]!, /next_check/)
+  assert.match(corrections[1]!, /finding/)
+  assert.equal(advice.finding, 'observed error')
+  assert.deepEqual(advice.evidence, [id])
+  assert.equal(result.decisions.filter(d => d.event === 'model_request' && d.role === 'oracle').length, 3)
 })
 
 test('a compiler-only commission can fix file citations once without new tools, quota or session', async t => {
@@ -682,7 +947,7 @@ test('a compiler-only commission can fix file citations once without new tools, 
 for (const retry of ['unknown ID', 'malformed JSON']) {
   test('an unsuccessful evidence correction yields unresolved advice: ' + retry, async t => {
     const { faux, run } = await fixture(t)
-    const reply = { verdict: 'narrowed', evidence: [], scope: 'not supported', next_check: 'unsupported action' }
+    const reply = { verdict: 'narrowed', evidence: [], scope: 'not supported', finding: 'No supporting observation', next_check: 'unsupported action' }
     let brief = ''
     faux.setResponses([consult, json(reply), retry === 'unknown ID' ? json({ ...reply, evidence: ['guess'] }) : fauxAssistantMessage('{'),
       ctx => { brief = lastBody(ctx); return stop }])
@@ -715,7 +980,7 @@ test('Pi compacts a split tool turn in place without restoring write access or s
     comparison(8),
     ctx => {
       log.push(latest(ctx))
-      return json({ verdict: 'unresolved', evidence: [], scope: 'pending', next_check: 'perform contrast' })
+      return json({ verdict: 'unresolved', evidence: [], scope: 'pending', finding: 'Comparison is pending', next_check: 'perform contrast' })
     },
     edit('ASYNC_BAD', 'STILL_LOCKED'), stop,
   ])
@@ -779,6 +1044,38 @@ for (const tokens of [64, 256]) {
   })
 }
 
+test('a truncated decision after tools can resume the same developer session once', async t => {
+  const { run, faux } = await fixture(t, 'repair', { generation: 256 })
+  let context = ''
+  faux.setResponses([tool('read', { path: 'definition.json' }),
+    fauxAssistantMessage('x'.repeat(1024), { stopReason: 'length' }), ctx => {
+      context = latest(ctx)
+      return initial('OK')[0]!
+    }, ...initial('OK').slice(1)])
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  assert.match(context, /truncated_turn/)
+  assert.equal(result.decisions.filter(d => d.event === 'session').length, 1)
+  const requests = result.decisions.filter(d => d.request).map(d => d.request)
+  assert.equal(requests[1].stopReason, 'length')
+  assert.equal(requests[1].spent, 256)
+  assert.equal(result.decisions.filter(d => d.event === 'review' && d.reason === 'retry_truncated_turn').length, 1)
+})
+
+for (const tokens of [450, 4096]) {
+  test('truncated decisions need another generation allowance and can only resume once, tokens ' + tokens, async t => {
+    const { run, faux, workspace } = await fixture(t, 'repair', { generation: 256, tokens })
+    const attempt = () => [tool('read', { path: 'definition.json' }),
+      fauxAssistantMessage('x'.repeat(1024), { stopReason: 'length' })]
+    faux.setResponses([...attempt(), ...attempt(), ...initial('OK')])
+    const result = await run()
+    assert.equal(result.status, 'failed', result.details)
+    assert.equal(result.state.reason, 'generation_truncated', result.details)
+    assert.equal(faux.state.callCount, tokens === 450 ? 2 : 4)
+    await assert.rejects(stat(join(workspace, 'solution.json')), /ENOENT/)
+  })
+}
+
 test('a length-truncated write is not executed and Pi can retry with the remaining budget', async t => {
   const { run, faux, workspace } = await fixture(t)
   const write = fauxToolCall('write', { path: 'sources/partial.cpp', content: 'incomplete' })
@@ -817,6 +1114,34 @@ test('an oversized specification is paged on window rebuild and remains availabl
   assert.equal(result.decisions.filter(d => d.event === 'tool' && d.name === 'evidence').length, 1)
 })
 
+for (const repaired of ['FIXED', 'NEW_BAD']) {
+  test('the last repair spends two remaining builds on full and clean verification only if correct: ' + repaired, async t => {
+    const { faux, run, workspace } = await fixture(t, 'repair', { builds: 3 })
+    faux.setResponses([...initial('BAD_CALL'), edit('BAD_CALL', repaired), submit])
+    const result = await run()
+    const passes = repaired === 'FIXED'
+    assert.equal(result.status, passes ? 'complete' : 'failed', result.details)
+    const stages = result.decisions.filter(d => ['compile','fast','full','verify'].includes(d.event)).map(d => d.event)
+    assert.deepEqual(stages, passes ? ['compile','full','verify'] : ['compile','full'])
+    assert.equal(result.state.budget.builds, passes ? 0 : 1)
+    if (!passes) await assert.rejects(stat(join(workspace, 'solution.json')), /ENOENT/)
+  })
+}
+
+test('a failed compile with only the verification reserve cannot open a new model turn', async t => {
+  const { faux, run, workspace } = await fixture(t, 'budget', { builds: 2 })
+  faux.setResponses(initial('BAD_CALL'))
+  const result = await run()
+  assert.equal(result.status, 'failed', result.details)
+  assert.equal(result.state.reason, 'budget_exhausted')
+  assert.equal(result.state.budget.builds, 1)
+  assert.match(result.state.recovery, /repair build.*verification reserve/)
+  const compiled = result.decisions.find(d => d.event === 'compile')
+  assert.ok(compiled.evidence.length > 0)
+  assert.ok(!result.decisions.some(d => d.event === 'model_request' && d.seq > compiled.seq))
+  await assert.rejects(stat(join(workspace, 'solution.json')), /ENOENT/)
+})
+
 test('budget runs out before a new build can consume the final verification reserve', async t => {
   const { faux, run, workspace } = await fixture(t, 'budget', { builds: 2 })
   faux.setResponses(initial('OK'))
@@ -825,6 +1150,28 @@ test('budget runs out before a new build can consume the final verification rese
   assert.equal(result.state.reason, 'budget_exhausted', result.details)
   assert.equal(result.state.budget.builds, 1)
   assert.match(result.state.recovery, /verification reserve/)
+  await assert.rejects(stat(join(workspace, 'solution.json')), /ENOENT/)
+})
+
+test('the Controlled model deadline during a stream is charged and classified as a budget stop', async t => {
+  const { faux, run, workspace } = await fixture(t, 'budget', {
+    wallSeconds: 10, fullSeconds: 3, tokens: 10000, generation: 1024,
+  })
+  faux.setResponses([async (_context, options) => {
+    assert.ok(options?.signal)
+    if (!options.signal.aborted) await once(options.signal, 'abort')
+    return submit
+  }])
+  const result = await run()
+  assert.equal(faux.state.callCount, 1)
+  assert.equal(result.status, 'failed', result.details)
+  assert.equal(result.state.reason, 'budget_exhausted')
+  assert.match(result.state.recovery, /wall time/)
+  const requests = result.decisions.filter(d => d.request).map(d => d.request)
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].stopReason, 'aborted')
+  assert.equal(requests[0].spent, requests[0].output || requests[0].generation)
+  assert.equal(result.state.budget.tokens, 10000 - requests[0].spent)
   await assert.rejects(stat(join(workspace, 'solution.json')), /ENOENT/)
 })
 
@@ -868,7 +1215,7 @@ for (const deviceSeconds of [116, 136]) {
 test('an investigation cannot spend the device allowance for the promised regression', async t => {
   const { faux, run, kb } = await fixture(t, 'repair', { deviceSeconds: 137, fullSeconds: 40, probeSeconds: 10 })
   faux.setResponses([...initial('ASYNC_BAD'), consult, comparison(),
-    json({ verdict: 'unresolved', evidence: [], scope: '038', next_check: 'recheck the remaining allowance' }), stop])
+    json({ verdict: 'unresolved', evidence: [], scope: '038', finding: 'No remaining checks', next_check: 'recheck the remaining allowance' }), stop])
   const result = await run()
   const denied = result.decisions.find(d => d.event === 'denied' && d.name === 'compare_runs')
   assert.match(denied.reason, /device time or verification reserve/)
@@ -959,6 +1306,7 @@ async function streamingLauncher(t: TestContext, scenario: 'success' | 'retry_bu
     '--controlled-budget', budget, '--base-url', 'http://127.0.0.1:' + address.port + '/v1']
   const command = await execute('bash', args, { timeout: 40000, maxBuffer: 1024 * 1024 * 4,
     env: { ...process.env, SEAM_AGENT_TMPDIR: root, SEAM_CONTROLLED_TOKENIZER: 'auto',
+      SEAM_CONTROLLED_TEMPERATURE: scenario === 'render' ? '0.65' : '',
       SEAM_CONTROLLED_EFFORT_FIELD: scenario === 'render' ? 'template' : 'top-level' } }).catch(e => e)
   const snapshot = await parse(join(output, 'run-root/stream/state.json'))
   return { snapshot, calls, tokenized, rendered, command, output }
@@ -971,6 +1319,7 @@ test('launcher and local streaming endpoint: Qwen fields, replay, tool definitio
   assert.equal(tokenized.length, calls.length)
   for (const [index, payload] of calls.entries()) {
     assert.equal(payload.max_tokens, 2048)
+    assert.equal(payload.temperature, undefined)
     assert.equal(payload.thinking_token_budget, undefined)
     assert.equal(payload.reasoning_effort, 'xhigh')
     assert.equal(payload.chat_template_kwargs.enable_thinking, true)
@@ -995,6 +1344,7 @@ test('a strict tokenizer can use full chat rendering without losing tools, templ
   assert.equal(snapshot.status, 'complete', JSON.stringify(snapshot.state.controlled))
   assert.equal(tokenized.length, 1)
   assert.equal(rendered.length, 4)
+  assert.ok(calls.every(p => p.temperature === 0.65))
   assert.deepEqual(rendered, calls)
   assert.ok(calls.every(p => p.thinking_token_budget === 1024 && p.max_tokens === 2048))
   assert.ok(calls.every(p => p.tools.length && p.reasoning_effort === undefined &&
@@ -1221,7 +1571,7 @@ test('a pre-edit consultation can cite a deduplicated lookup and return to the s
     json({ action: 'consult', question: 'Is HF32 viable?', criterion: 'Check the CANN signature' }),
     query, ctx => { id = JSON.parse(lastBody(ctx)).id; return query },
     ctx => { repeated = JSON.parse(lastBody(ctx, 'toolResult')); return tool('evidence', { id: repeated.id }) },
-    ctx => json({ verdict: 'narrowed', evidence: [id], scope: JSON.parse(lastBody(ctx, 'toolResult')).query, next_check: 'check target headers' }),
+    ctx => json({ verdict: 'narrowed', evidence: [id], scope: JSON.parse(lastBody(ctx, 'toolResult')).query, finding: 'The declaration needs confirmation', next_check: 'check target headers' }),
     ctx => { advice = JSON.parse(lastBody(ctx).split('\n').at(-2)!); return initial('OK')[0]! },
     ...initial('OK').slice(1),
   ])
@@ -1262,7 +1612,7 @@ test('oracle can reduce a sequence and mark a single input, without turning diag
   let diagnostic: any, handoff: any
   faux.setResponses([...initial('ASYNC_BAD'), consult, sequence, probe,
     ctx => { diagnostic = JSON.parse(lastBody(ctx)); return probe },
-    () => json({ verdict: 'narrowed', evidence: [diagnostic.id], scope: 'marked data only', next_check: 'compare original inputs' }),
+    () => json({ verdict: 'narrowed', evidence: [diagnostic.id], scope: 'marked data only', finding: 'The measured values differ', next_check: 'compare original inputs' }),
     ctx => { handoff = JSON.parse(lastBody(ctx).split('\n').at(-2)!); return resume(handoff.candidate_sha256, diagnostic.id) },
     stop])
   const result = await run()
@@ -1281,7 +1631,7 @@ test('a stuck pause commissions one investigation and still requires a real cont
   const { run, faux } = await fixture(t)
   const guess = resume('wrong', 'missing')
   faux.setResponses([...initial('ASYNC_BAD'), guess, guess,
-    json({ verdict: 'unresolved', evidence: [], scope: '038', next_check: 'check the stream' }), guess, stop])
+    json({ verdict: 'unresolved', evidence: [], scope: '038', finding: 'No stream observation', next_check: 'check the stream' }), guess, stop])
   const result = await run()
   assert.equal(result.state.reason, 'no_verifiable_solution', result.details)
   assert.deepEqual(result.decisions.filter(d => d.event === 'session' && d.role === 'oracle').map(d => d.after.oracle_trigger), ['unresolved_conflict'])
@@ -1296,7 +1646,7 @@ test('three changing failure sets without progress trigger investigation with ea
     edit('ALTERNATIVE', 'NEW_BAD ALTERNATIVE'), both,
     ctx => {
       ticket = JSON.parse(lastBody(ctx).split('\n').at(-2)!)
-      return json({ verdict: 'narrowed', evidence: ['card'], scope: 'tail', next_check: 'audit both branches' })
+      return json({ verdict: 'narrowed', evidence: ['card'], scope: 'tail', finding: 'The card covers one branch', next_check: 'audit both branches' })
     }, edit('NEW_BAD ALTERNATIVE', 'FIXED'), submit])
   const result = await run()
   assert.equal(result.status, 'complete', result.details)
@@ -1305,7 +1655,14 @@ test('three changing failure sets without progress trigger investigation with ea
   assert.deepEqual(ticket.submission.branches, [branch, { ...branch, value: 39 }])
   assert.match(ticket.prior_attempts[0].failure, /case-038/)
   assert.match(ticket.prior_attempts[1].failure, /case-039/)
-  assert.ok(ticket.prior_attempts.every((f: any) => !ticket.evidence.includes(f.version)))
+  assert.ok(ticket.prior_attempts.every((f: any) => !Object.hasOwn(f, 'version')))
+  const old = result.decisions.filter(d => d.event === 'pack' && d.reason === 'candidate_frozen')
+    .slice(0, 2).map(d => d.evidence[0])
+  assert.equal(old.length, 2)
+  for (const id of old) {
+    assert.ok(id && !ticket.evidence.includes(id))
+    assert.ok(!JSON.stringify(ticket.prior_attempts).includes(id))
+  }
 })
 
 test('expanding fast coverage is not evidence that failures are drifting', async t => {
@@ -1336,7 +1693,7 @@ test('the oracle can inspect research, frozen source and trace but cannot change
     ctx => { received.push(lastBody(ctx)); return tool('evidence', { id: 'research' }) },
     ctx => { received.push(lastBody(ctx)); return tool('write', { path: 'sources/main.py', content: 'UNAUTHORIZED' }) },
     ctx => { received.push(lastBody(ctx))
-      return json({ verdict: 'narrowed', evidence: [observation], scope: '038', next_check: 'inspect the boundary' }) },
+      return json({ verdict: 'narrowed', evidence: [observation], scope: '038', finding: 'The boundary differs', next_check: 'inspect the boundary' }) },
     stop,
   ])
   const result = await run()
@@ -1352,7 +1709,7 @@ test('alternating regressions commission an investigation without revoking edits
   const { run, faux } = await fixture(t)
   faux.setResponses([
     ...initial('NEW_BAD'), edit('NEW_BAD', 'ALTERNATIVE'), submit, edit('ALTERNATIVE', 'NEW_BAD V3'), submit,
-    json({ verdict: 'unresolved', evidence: [], scope: 'cycle', next_check: 'inspect branch' }), edit('NEW_BAD V3', 'FIXED'), submit,
+    json({ verdict: 'unresolved', evidence: [], scope: 'cycle', finding: 'The branch is untested', next_check: 'inspect branch' }), edit('NEW_BAD V3', 'FIXED'), submit,
   ])
   const result = await run()
   assert.equal(result.status, 'complete', result.details)
@@ -1424,7 +1781,7 @@ for (const trigger of ['replay', 'compare_runs', 'oracle']) {
     const experiment = trigger === 'replay' ? tool('replay', { uuid: 'case-038', sync: 'blocking' }) : comparison()
     faux.setResponses([...initial('ASYNC_BAD'),
       ...(trigger === 'oracle' ? [consult, experiment,
-        json({ verdict: 'unresolved', evidence: [], scope: 'one case', next_check: 'inspect comparison' })] : [experiment]),
+        json({ verdict: 'unresolved', evidence: [], scope: 'one case', finding: 'One case is insufficient', next_check: 'inspect comparison' })] : [experiment]),
       ctx => { tools = getCurrentTools(ctx.messages).map(t => t.name); return edit('ASYNC_BAD', 'BYPASS') }, submit, stop])
     const result = await run()
     const event = result.decisions.find(d => d.event === 'tool' && d.name === (trigger === 'replay' ? trigger : 'compare_runs'))
@@ -1569,14 +1926,14 @@ test('a second investigator may inspect an observation but cannot open the previ
       const result = JSON.parse(lastBody(ctx))
       comparisonId = result.id
       observationId = result.evidence[0]
-      return json({ verdict: 'unresolved', evidence: [comparisonId], scope: 'private-advice', next_check: 'verify dtype' })
+      return json({ verdict: 'unresolved', evidence: [comparisonId], scope: 'private-advice', finding: 'Comparison needs a dtype check', next_check: 'verify dtype' })
     },
     json({ action: 'consult', question: 'Inspect dtype on 038', criterion: 'Use measured rows' }),
     ctx => { seen.push(lastBody(ctx)); return tool('evidence', { id: comparisonId }) },
     ctx => { seen.push(lastBody(ctx)); return tool('evidence', { id: observationId }) },
     ctx => {
       seen.push(lastBody(ctx))
-      return json({ verdict: 'narrowed', evidence: [observationId], scope: '038 only', next_check: 'inspect casts' })
+      return json({ verdict: 'narrowed', evidence: [observationId], scope: '038 only', finding: 'The observation only covers the singleton', next_check: 'inspect casts' })
     }, stop])
   const result = await run()
   assert.equal(result.state.reason, 'no_verifiable_solution', result.details)
@@ -1588,7 +1945,9 @@ test('a second investigator may inspect an observation but cannot open the previ
 })
 
 test('an outer build phase timeout preserves the frozen version, budget, and recovery instructions', async t => {
-  const { run, faux, workspace } = await fixture(t, 'slow_build', {}, 1.5)
+  // The same phase timer also covers runtime detection on the shared mount.
+  // Give the preflight time to start Python, then time out the 8s fake build.
+  const { run, faux, workspace } = await fixture(t, 'slow_build', {}, 4)
   faux.setResponses(initial('OK'))
   const result = await run()
   assert.equal(result.status, 'failed', result.details)
@@ -1668,4 +2027,68 @@ test('auto mode leases the original device for both the comparison and its exact
     assert.equal((await lines(trial.traces))[0].provenance.device, 3)
   }
   assert.equal(regression[0].sync, 'async')
+})
+
+test('a fast host timeout records the failed attempt and still requires a fresh full pair', async t => {
+  const { run, faux, kb } = await fixture(t, 'fast_host_timeout', { probeSeconds: 2 })
+  faux.setResponses(initial('OK'))
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  const transition = result.decisions.find(d => d.reason === 'fast_timeout')
+  assert.ok(transition && transition.after.route === 'full')
+  const item = await parse(join(result.directory, 'records', transition.evidence[0] + '.json'))
+  assert.equal(item.action, 'fast')
+  assert.equal(item.probe.progress, undefined)
+  assert.equal(item.candidate_sha256, result.state.candidate_sha256)
+  assert.match(item.reason, /time allocation exhausted/)
+  assert.ok(!result.state.evidence.includes(item.id))
+  const full = (await lines(join(kb, 'executions.jsonl'))).filter(e => e.operation === 'full')
+  assert.deepEqual(full.map(e => e.verify), [false, true])
+})
+
+test('argument validation rejects an invalid edit and omits the repeated source from the tool error', async t => {
+  const { run, faux, workspace } = await fixture(t)
+  let denial = ''
+  faux.setResponses([
+    tool('write', { path: 'sources/main.py', content: source('STABLE') }),
+    tool('edit', { path: 'sources/main.py', content: 'REJECTED_PAYLOAD', newText: 'BAD' }),
+    ctx => { denial = lastBody(ctx, 'toolResult'); return stop },
+  ])
+  const result = await run()
+  const rejected = result.decisions.find(d => d.event === 'denied' && d.name === 'edit')
+  assert.ok(rejected)
+  for (const text of [denial, rejected.reason]) {
+    assert.match(text, /oldText/)
+    assert.doesNotMatch(text, /Received arguments|REJECTED_PAYLOAD/)
+  }
+  assert.equal(await readFile(join(workspace, 'sources/main.py'), 'utf8'), source('STABLE'))
+})
+
+test('NPU lease queueing longer than probeSeconds is charged without turning a quick probe into a timeout', async t => {
+  const { run, faux, root } = await fixture(t, 'repair', { probeSeconds: 2 })
+  const holder = spawn(python, ['-c', [
+    'from pathlib import Path',
+    'import time,fcntl',
+    'Path("pool").mkdir(exist_ok=True)',
+    'fd = open("pool/card_0.lock", "w")',
+    'fcntl.flock(fd, fcntl.LOCK_EX)',
+    'print("locked", flush=True)',
+    'end = time.monotonic() + 20',
+    'while not list(Path("runs/fixture/controlled/builds").glob("*/observation.json")) and time.monotonic() < end:',
+    '    time.sleep(0.025)',
+    'time.sleep(3.5)',
+  ].join('\n')], { cwd: root })
+  t.after(() => { if (holder.exitCode === null) holder.kill() })
+  await once(holder.stdout, 'data')
+  faux.setResponses(initial('OK'))
+  const result = await run()
+  assert.equal(result.status, 'complete', result.details)
+  const leases = await lines(join(result.directory, 'leases.jsonl'))
+  const first = leases[0]
+  assert.equal(first.action, 'fast')
+  assert.ok(first.wait_ms >= 2000 && first.hold_ms < 2000, JSON.stringify(first))
+  assert.equal(leases.length, 3)
+  const fast = result.decisions.find(d => d.event === 'fast')
+  assert.equal(fast.reason, 'fast_pass_is_diagnostic')
+  assert.ok(fast.before.budget.deviceSeconds - fast.after.budget.deviceSeconds >= 2)
 })

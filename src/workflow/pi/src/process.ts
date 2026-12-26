@@ -55,9 +55,19 @@ export async function runShell(command: string | string[], options: { cwd: strin
   }
 }
 
-export async function runProcess(command: string, args: string[], options: { cwd: string; input: unknown; signal: AbortSignal; maxBytes?: number }): Promise<string> {
+export async function runProcess(command: string, args: string[], options: {
+  cwd: string; input: unknown; signal: AbortSignal; maxBytes?: number; onLease?: (waiting: boolean) => void
+}): Promise<string> {
   options.signal.throwIfAborted()
-  const child = spawn(command, args, { cwd: options.cwd, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] })
+  const child = spawn(command, args, { cwd: options.cwd, detached: process.platform !== 'win32',
+    stdio: ['pipe', 'pipe', 'pipe', options.onLease ? 'pipe' : 'ignore'] })
+  // Lease notifications have a separate descriptor, so ordinary log output
+  // and the JSON result cannot suspend a deadline.
+  child.stdio[3]?.on('data', (data: Buffer) => {
+    for (const marker of data.toString('ascii')) {
+      if (marker === 'W' || marker === 'A') options.onLease?.(marker === 'W')
+    }
+  })
   let output = ''
   let errors = ''
   const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') }
@@ -104,9 +114,9 @@ export async function runProcess(command: string, args: string[], options: { cwd
     if (stream === 'stdout') output += decoders.stdout.write(chunk)
     else errors += decoders.stderr.write(chunk)
   }
-  child.stdout.on('data', chunk => capture('stdout', chunk))
-  child.stderr.on('data', chunk => capture('stderr', chunk))
-  child.stdin.on('error', error => { failure ??= error; void stop() })
+  child.stdout!.on('data', chunk => capture('stdout', chunk))
+  child.stderr!.on('data', chunk => capture('stderr', chunk))
+  child.stdin!.on('error', error => { failure ??= error; void stop() })
   options.signal.addEventListener('abort', onAbort, { once: true })
   if (options.signal.aborted) onAbort()
   try {
@@ -119,7 +129,7 @@ export async function runProcess(command: string, args: string[], options: { cwd
         else if (code !== 0) reject(new Error(`Bridge exited ${code ?? signal}: ${errors}`))
         else resolve()
       })
-      child.stdin.end(JSON.stringify(options.input))
+      child.stdin!.end(JSON.stringify(options.input))
     })
     return output
   } finally {

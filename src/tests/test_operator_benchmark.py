@@ -1,6 +1,7 @@
 """Tests for single-operator KernelBench helpers."""
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,7 @@ from workflow.operator_benchmark import (
     build_failure_manifest,
     classify_operator_evaluation,
     configure_operator_runtime,
+    detect_operator_runtime,
     format_diagnostic_artifacts_context,
     summarize_traces,
     validate_operator_artifact,
@@ -25,6 +27,32 @@ from workflow.validators.validate_operator_evaluation import validate as validat
 from workflow.validators.validate_operator_error_analysis import validate as validate_error_analysis
 
 WORKFLOW_DIR = Path(__file__).resolve().parents[1] / "workflow"
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_npu_runtime_probe_shares_one_torch_import(tmp_path, monkeypatch, available):
+    imports = []
+    def probe(command, **kwargs):
+        assert kwargs["cwd"] == tmp_path
+        output = ""
+        if "-c" in command and "import json, torch" in command[-1]:
+            imports.append(command)
+            output = "startup log\n" + json.dumps(dict(
+                torch_version="2.8.0+cpu", torch_npu_version="2.8.0",
+                npu_available=available, device_count=int(available),
+                device_names=["Ascend910B2C"] if available else [],
+                apis=["npu_flash_attention_score_v3"],
+            ))
+        return subprocess.CompletedProcess(command, 0, output, "")
+
+    monkeypatch.setattr(subprocess, "run", probe)
+    facts = detect_operator_runtime(kernelbench_root=tmp_path, target_soc="Ascend910B2C", probe_in_root=True)
+    assert len(imports) == 1
+    assert facts["runtime_status"] == ("ready" if available else "blocked")
+    assert facts["device_count"] == int(available)
+    assert facts["torch_version"] == "2.8.0+cpu" and facts["torch_npu_version"] == "2.8.0"
+    assert facts["api_availability"]["npu_flash_attention_score_v3"]["available"]
+    assert not facts["api_availability"]["npu_grouped_matmul_swiglu_quant_v2"]["available"]
 
 
 @pytest.fixture

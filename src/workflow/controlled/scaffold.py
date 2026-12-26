@@ -118,7 +118,10 @@ def _sources(card: dict, namespace: str, op: str) -> tuple[dict[str, str], list[
     kernel_args = [f"GM_ADDR {name}" for name in buffers + outputs]
     signature = ",\n    ".join(params)
     launch_args = ",\n            ".join(pointers)
-    host = f'''#include <ATen/ATen.h>
+    # NPUStream.h brings torch_npu's bundled ACL headers with the same guards
+    # as the target toolkit. Establish the public SDK declarations first.
+    host = f'''#include <acl/acl.h>
+#include <ATen/ATen.h>
 #include <torch/library.h>
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "torch_npu/csrc/framework/OpCommand.h"
@@ -133,7 +136,8 @@ namespace {{
     const uint32_t block_dim = SEAM_TODO;
     auto stream = c10_npu::getCurrentNPUStream().stream(false);
     auto launch = [=]() -> int {{
-        // SEAM_TODO: pack non-tensor inputs, sizes, strides and tiling for the kernel ABI.
+        // GM_ADDR carries an address only. Keep argument order and types identical on both sides.
+        // SEAM_TODO: pack required dtype, non-tensor inputs, sizes, strides and tiling for the kernel ABI.
         return ACLRT_LAUNCH_KERNEL(seam_kernel)(block_dim, stream,
             {launch_args}, SEAM_TODO);
     }};
@@ -150,6 +154,8 @@ TORCH_LIBRARY_IMPL({namespace}, {dispatch}, m) {{
 }}
 '''
     kernel = f'''#include "kernel_operator.h"
+
+using namespace AscendC;
 
 extern "C" __global__ __aicore__ void seam_kernel({", ".join(kernel_args)}, SEAM_TODO) {{
     // SEAM_TODO: implement partitioning, transfers, computation, precision and synchronization.
@@ -184,6 +190,7 @@ def create_scaffold(task: Path, card: dict, target_soc: str) -> dict:
     return {
         "files": [SPEC, *sources], "build_method": build["build_method"],
         "target_hardware": build["target_hardware"], "custom_op": f"torch.ops.{namespace}.{op}",
+        "device_api_namespace": "AscendC",
         "unresolved_inputs": unresolved,
         "remaining_work": (
             "Complete SEAM_TODO: verify types and output arity, allocate outputs, define the "

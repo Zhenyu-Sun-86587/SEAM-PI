@@ -177,6 +177,7 @@ def evaluate_and_summarize_operator(
     iteration: str = "0",
     timeout: int = 0,
     runtime_env_file: str | Path | None = None,
+    leased_device: int | None = None,
 ) -> dict[str, Any]:
     """Freeze the packed candidate, run the shared full eval, and attach repair evidence."""
     task = Path(task_dir).expanduser().resolve()
@@ -216,6 +217,8 @@ def evaluate_and_summarize_operator(
 
     visible = env.get("ASCEND_RT_VISIBLE_DEVICES") or os.getenv("ASCEND_RT_VISIBLE_DEVICES", "")
     device = os.getenv("SEAM_ASCEND_DEVICE") or visible.partition(",")[0].strip() or "0"
+    if leased_device is not None:
+        device = str(leased_device)
     resource_before = _resource_snapshot(evaluation_dir)
     feedback = kernel_eval.evaluate(
         task=task, solution=snapshot_path, kernelbench_root=Path(kernelbench_root),
@@ -651,21 +654,35 @@ def detect_operator_runtime(
         return command_output([python_executable, "-c", script])
 
     _, python_version = command_output([python_executable, "--version"])
-    torch_ok, torch_data = python_probe(
-        "import torch; print(torch.__version__); "
-        "print(bool(getattr(torch, 'npu', None) and torch.npu.is_available()))"
-    )
-    torch_npu_ok, torch_npu_data = python_probe(
-        "import torch_npu; print(getattr(torch_npu, '__version__', 'unknown'))"
-    )
+    version_gated_apis = [
+        ("npu_grouped_matmul_swiglu_quant_v2", "npu_grouped_matmul_swiglu_quant", "8.5"),
+        ("npu_flash_attention_score_v3", "npu_flash_attention_score_v2", "8.5"),
+    ]
+    # Import torch and the NPU plugin once, in the selected benchmark Python.
+    # Availability, version and gated API flags must refer to the same process.
+    ok, output = python_probe(f"""
+import json, torch, torch_npu
+count = torch.npu.device_count()
+names = {[entry[0] for entry in version_gated_apis]!r}
+print(json.dumps(dict(
+    torch_version=torch.__version__,
+    torch_npu_version=getattr(torch_npu, "__version__", "unknown"),
+    npu_available=bool(torch.npu.is_available()),
+    device_count=count,
+    device_names=[torch.npu.get_device_name(0)] if count else [],
+    apis=[name for name in names if hasattr(torch_npu, name)],
+)))
+""")
+    try:
+        facts = json.loads(output.splitlines()[-1]) if ok and output else {}
+    except json.JSONDecodeError:
+        facts = {}
+    if not isinstance(facts, dict):
+        facts = {}
     deps: dict[str, bool] = {}
     for package in ("decorator", "scipy", "attrs", "psutil"):
         ok, _ = python_probe(f"import {package}")
         deps[package] = ok
-    npu_ok, npu_data = python_probe(
-        "import torch; print(torch.npu.device_count()); "
-        "print(torch.npu.get_device_name(0) if torch.npu.device_count() else '')"
-    )
     smi_ok, smi_data = command_output(["npu-smi", "info"])
     kernelbench_ok, kernelbench_data = command_output(
         ["uv", "run", "npu-kernelbench", "--help"]
@@ -677,12 +694,15 @@ def detect_operator_runtime(
     )
     blocking: list[str] = []
     warnings: list[str] = []
-    if not torch_ok or "True" not in torch_data:
-        blocking.append("torch_npu NPU availability check failed")
-    if not torch_npu_ok:
-        blocking.append("torch_npu import failed")
-    if not npu_ok:
-        blocking.append("NPU device probe failed")
+    if not facts:
+        blocking.append("torch / torch_npu runtime probe failed")
+    else:
+        if facts.get("npu_available") is not True:
+            blocking.append("torch_npu NPU availability check failed")
+        if not facts.get("torch_npu_version"):
+            blocking.append("torch_npu version unavailable")
+        if not facts.get("device_count") or not facts.get("device_names"):
+            blocking.append("NPU device probe failed")
     if not smi_ok:
         warnings.append("npu-smi info failed")
     if not kernelbench_ok:
@@ -695,15 +715,8 @@ def detect_operator_runtime(
 
     # Probe CANN API availability
     api_availability: dict[str, dict[str, Any]] = {}
-    version_gated_apis = [
-        ("npu_grouped_matmul_swiglu_quant_v2", "npu_grouped_matmul_swiglu_quant", "8.5"),
-        ("npu_flash_attention_score_v3", "npu_flash_attention_score_v2", "8.5"),
-    ]
     for v2_api, v1_api, min_version in version_gated_apis:
-        probe_ok, probe_result = python_probe(
-            f"import torch_npu; print(hasattr(torch_npu, '{v2_api}'))"
-        )
-        available = probe_ok and "True" in probe_result
+        available = v2_api in facts.get("apis", [])
         api_availability[v2_api] = {
             "available": available,
             "fallback": v1_api,
@@ -717,15 +730,11 @@ def detect_operator_runtime(
         "runtime_status": "blocked" if blocking else ("warning" if warnings else "ready"),
         "python_executable": python_executable,
         "python_version": python_version,
-        "torch_version": torch_data.splitlines()[0] if torch_data else "",
-        "torch_npu_version": torch_npu_data,
-        "npu_available": "True" in torch_data,
-        "device_count": (
-            int(npu_data.splitlines()[0])
-            if npu_ok and npu_data.splitlines() and npu_data.splitlines()[0].isdigit()
-            else 0
-        ),
-        "device_names": npu_data.splitlines()[1:] if npu_ok else [],
+        "torch_version": facts.get("torch_version", ""),
+        "torch_npu_version": facts.get("torch_npu_version", ""),
+        "npu_available": facts.get("npu_available") is True,
+        "device_count": facts.get("device_count", 0),
+        "device_names": facts.get("device_names", []),
         "target_soc": target_soc,
         "driver_version": smi_data[:1000] if smi_ok else "",
         "firmware_version": "",

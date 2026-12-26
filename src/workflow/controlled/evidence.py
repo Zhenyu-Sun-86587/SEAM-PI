@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 
 from .artifacts import read, save
-from .knowledge import lookup
+from .knowledge import include_candidates, lookup
 
 _ERROR = re.compile(r"\b(?:fatal )?error(?:\s+[A-Z]\d+)?:", re.I)
 _LOCATION = re.compile(r"(?P<file>[^:\s]+\.(?:cpp|cc|cxx|c|h|hpp|asc)):(?P<line>\d+)(?::\d+)?")
@@ -35,13 +35,22 @@ def compile_error(log: str, solution: Path, index: dict) -> dict:
                     call = code[n]
                     break
     symbol = re.search(
-        r"(?:call to|member named|identifier|overload for|function(?= ['‘\x60])) ['‘\x60]?([\w:]+)",
+        r"(?:call to|member named|unknown type name|identifier|overload for|constructor for initialization of|"
+        r"no template named|use of class template|"
+        r"function(?= ['‘\x60])) ['‘\x60]?([\w:]+)",
         first,
     )
     if not symbol:
+        symbol = re.search(r"not implicitly convertible to ['‘\x60]([\w:]+)['’]", first)
+    if not symbol:
         symbol = re.search(r"([\w:]+)\s*(?:<[^;()]+>)?\(", call)
     name = symbol.group(1) if symbol else ""
-    notes = lines[hit + 1:hit + 35]
+    # A later overload error can otherwise alter the first failure's signature.
+    notes = []
+    for line in lines[hit + 1:hit + 35]:
+        if _ERROR.search(line):
+            break
+        notes.append(line)
     options = [
         line[:2000]
         for line in lines
@@ -50,8 +59,25 @@ def compile_error(log: str, solution: Path, index: dict) -> dict:
     arguments = [
         line for line in notes if re.search(r"argument|conversion|deduced|parameter", line, re.I)
     ]
+    # A single compile often diagnoses several independent lines. Keep the
+    # first error as the stable failure identity and list the others separately.
+    additional = []
+    seen = {_ERROR.split(first, maxsplit=1)[-1].strip()}
+    for line in lines[hit + 1:]:
+        error = _ERROR.search(line)
+        location = _LOCATION.search(line) if error else None
+        if not error or not location or location.end() > error.start():
+            continue
+        message = line[error.end():].strip()
+        if message in seen:
+            continue
+        seen.add(message)
+        additional.append(f"{Path(location['file']).name}:{location['line']}: {message[:350]}")
+        if len(additional) >= 15:
+            break
     evidence = {
         "first_error": first,
+        "additional_errors": additional,
         "call_site": call,
         "symbol": name,
         "arguments": arguments[:6],
@@ -63,6 +89,19 @@ def compile_error(log: str, solution: Path, index: dict) -> dict:
         "diagnostic": "\n".join(lines[max(0, hit - 3) : hit + 15])[:5000],
         "lookup": lookup(index, "symbol", name) if name else None,
     }
+    missing = re.search(r"['‘]([^'’]+)['’] file not found", first)
+    if missing:
+        evidence["sdk_include_candidates"] = include_candidates(index, log, missing.group(1))
+    suggested = re.search(r"did you mean ['‘\x60]([\w:]+)['’]?", first)
+    if suggested:
+        evidence["suggestion_lookup"] = lookup(index, "symbol", suggested.group(1))
+    # Missing members have no declaration of their own. Use the compiler's
+    # owner to find the public enum or class without choosing a replacement.
+    owner = re.search(r"no member named ['‘\x60]\w+['’] in ['‘\x60]([\w:]+)(?:<|['’])", first)
+    if owner and not (evidence["lookup"] or {}).get("results"):
+        declaration = lookup(index, "symbol", owner.group(1))
+        if declaration["results"]:
+            evidence["owner_lookup"] = declaration
     # Exclude build roots, timestamps, line and column drift. Keep argument types.
     message = _ERROR.split(first, maxsplit=1)[-1]
     detail = " ".join(re.split(r"(?:note|error):", s)[-1] for s in arguments[:3])
